@@ -1,0 +1,27 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "TPS7A2033",
+  "aliases": ["TPS7A2033PDBVR", "TPS7A2033PDBYR"],
+  "manufacturer": "TI",
+  "category": "ldo",
+  "reviewed": false,
+  "confidence": "low",
+  "sources": [],
+  "pins": {
+    "IN":   {"function": "power_in"},
+    "OUT":  {"function": "power_out"},
+    "GND":  {"function": "ground"},
+    "EN":   {"function": "enable", "active": "high"},
+    "NC":   {"function": "no_connect"}
+  },
+  "requirements": [
+    {
+      "kind": "control_level", "pin": "EN", "expect": "high", "confidence": "low",
+      "why": "TODO：确认 EN 是否为高有效使能；若需要可控使能则应接 MCU 而非直接上拉"
+    },
+    {
+      "kind": "no_connect", "pin": "NC", "confidence": "medium",
+      "why": "NC 脚按手册应悬空"
+    }
+  ]
+}

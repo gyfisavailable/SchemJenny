@@ -1,0 +1,41 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "LD39050",
+  "aliases": ["LD39050PU33R", "LD39050PU25R", "LD39050PUR"],
+  "manufacturer": "STMicroelectronics",
+  "category": "ldo",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": [
+    "LD39050 Datasheet, DocID15470 Rev 5",
+    "Table 1 Pin description（第 5 页）",
+    "Table 5/6 Electrical characteristics: COUT 1~22uF（第 9-10 页）",
+    "6.2 Enable function（第 18 页）",
+    "6.3 Power Good function（第 18 页）"
+  ],
+  "pins": {
+    "EN":   {"function": "enable", "active": "high",
+             "note": "高于 0.9V 开启、低于 0.4V 关闭；无内部上拉，不能悬空"},
+    "GND":  {"function": "ground"},
+    "PG":   {"function": "power_good",
+             "note": "开漏输出，输出正常时为高阻。使用时需外部上拉（建议 100k~1M，接 VIN 或 VOUT）；不使用则必须悬空"},
+    "VOUT": {"function": "power_out"},
+    "VIN":  {"function": "power_in", "note": "输入 1.5~5.5V"},
+    "NC":   {"function": "no_connect"},
+    "EP":   {"function": "thermal_pad", "note": "裸露焊盘必须接 GND"}
+  },
+  "requirements": [
+    {
+      "kind": "control_level", "pin": "EN", "expect": "high", "confidence": "high",
+      "why": "EN 高于 0.9V 才开启、低于 0.4V 关闭；且该脚无内部上拉，悬空会让开关状态不确定"
+    },
+    {
+      "kind": "decoupling", "pin": "VOUT", "min": "1uF", "to": "GND", "confidence": "high",
+      "why": "手册规定输出电容 1~22uF（陶瓷）；低于 1uF 会影响环路稳定性，可能振荡"
+    },
+    {
+      "kind": "no_connect", "pin": "NC", "confidence": "medium",
+      "why": "NC 脚按手册应保持悬空"
+    }
+  ]
+}

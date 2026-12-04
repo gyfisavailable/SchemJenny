@@ -1,0 +1,866 @@
+{
+ "schema": "schemjenny.review_packet/1",
+ "project": {
+  "name": "stm32f103c8t6_AIG_copy",
+  "pages": [
+   "Schematic1/P1",
+   "Schematic1/P2",
+   "Schematic1/P3",
+   "Schematic1/P4",
+   "Schematic1/STM32F103C8T6_Minimal"
+  ]
+ },
+ "stats": {
+  "parts": 24,
+  "nets": 47,
+  "unnamedNets": 0,
+  "floatingPins": 0,
+  "wires": 123
+ },
+ "parts": [
+  {
+   "ref": "C1",
+   "kind": "capacitor",
+   "value": "20pF",
+   "page": "Schematic1/P1",
+   "pinCount": 2,
+   "props": {
+    "Manufacturer Part": "CL10C200JB8NNNC"
+   }
+  },
+  {
+   "ref": "C10",
+   "kind": "capacitor",
+   "value": "10uF",
+   "page": "Schematic1/P1",
+   "pinCount": 2,
+   "props": {
+    "Manufacturer Part": "CL10A106KP8NNNC"
+   }
+  },
+  {
+   "ref": "C2",
+   "kind": "capacitor",
+   "value": "20pF",
+   "page": "Schematic1/P1",
+   "pinCount": 2,
+   "props": {
+    "Manufacturer Part": "CL10C200JB8NNNC"
+   }
+  },
+  {
+   "ref": "C3",
+   "kind": "capacitor",
+   "value": "100nF",
+   "page": "Schematic1/P1",
+   "pinCount": 2,
+   "props": {
+    "Manufacturer Part": "CL10B104KB8NNNC"
+   }
+  },
+  {
+   "ref": "C4",
+   "kind": "capacitor",
+   "value": "100nF",
+   "page": "Schematic1/P1",
+   "pinCount": 2,
+   "props": {
+    "Manufacturer Part": "CL10B104KB8NNNC"
+   }
+  },
+  {
+   "ref": "C5",
+   "kind": "capacitor",
+   "value": "100nF",
+   "page": "Schematic1/P1",
+   "pinCount": 2,
+   "props": {
+    "Manufacturer Part": "CL10B104KB8NNNC"
+   }
+  },
+  {
+   "ref": "C6",
+   "kind": "capacitor",
+   "value": "100nF",
+   "page": "Schematic1/P1",
+   "pinCount": 2,
+   "props": {
+    "Manufacturer Part": "CL10B104KB8NNNC"
+   }
+  },
+  {
+   "ref": "C7",
+   "kind": "capacitor",
+   "value": "1uF",
+   "page": "Schematic1/P1",
+   "pinCount": 2,
+   "props": {
+    "Manufacturer Part": "CL10A105KB8NNNC"
+   }
+  },
+  {
+   "ref": "C8",
+   "kind": "capacitor",
+   "value": "100nF",
+   "page": "Schematic1/P1",
+   "pinCount": 2,
+   "props": {
+    "Manufacturer Part": "CL10B104KB8NNNC"
+   }
+  },
+  {
+   "ref": "C9",
+   "kind": "capacitor",
+   "value": "10uF",
+   "page": "Schematic1/P1",
+   "pinCount": 2,
+   "props": {
+    "Manufacturer Part": "CL10A106KP8NNNC"
+   }
+  },
+  {
+   "ref": "D1",
+   "kind": "led",
+   "value": "KT-0603G",
+   "page": "Schematic1/P1",
+   "pinCount": 2,
+   "props": {
+    "Manufacturer Part": "KT-0603G"
+   }
+  },
+  {
+   "ref": "D2",
+   "kind": "led",
+   "value": "KT-0603G",
+   "page": "Schematic1/P1",
+   "pinCount": 2,
+   "props": {
+    "Manufacturer Part": "KT-0603G"
+   }
+  },
+  {
+   "ref": "J1",
+   "kind": "connector",
+   "value": "1x20",
+   "page": "Schematic1/P1",
+   "pinCount": 20,
+   "props": {
+    "Manufacturer Part": "2.54-1*20"
+   }
+  },
+  {
+   "ref": "J2",
+   "kind": "connector",
+   "value": "1x20",
+   "page": "Schematic1/P1",
+   "pinCount": 20,
+   "props": {
+    "Manufacturer Part": "2.54-1*20"
+   }
+  },
+  {
+   "ref": "J3",
+   "kind": "connector",
+   "value": "1x4",
+   "page": "Schematic1/P1",
+   "pinCount": 4,
+   "props": {
+    "Manufacturer Part": "PZ254V-11-04P"
+   }
+  },
+  {
+   "ref": "J4",
+   "kind": "connector",
+   "value": "1x2",
+   "page": "Schematic1/P1",
+   "pinCount": 2,
+   "props": {
+    "Manufacturer Part": "PZ254V-11-02P"
+   }
+  },
+  {
+   "ref": "R1",
+   "kind": "resistor",
+   "value": "10k",
+   "page": "Schematic1/P1",
+   "pinCount": 2,
+   "props": {
+    "Manufacturer Part": "0603WAF1002T5E"
+   }
+  },
+  {
+   "ref": "R2",
+   "kind": "resistor",
+   "value": "10k",
+   "page": "Schematic1/P1",
+   "pinCount": 2,
+   "props": {
+    "Manufacturer Part": "0603WAF1002T5E"
+   }
+  },
+  {
+   "ref": "R3",
+   "kind": "resistor",
+   "value": "1k",
+   "page": "Schematic1/P1",
+   "pinCount": 2,
+   "props": {
+    "Manufacturer Part": "0603WAF1001T5E"
+   }
+  },
+  {
+   "ref": "R4",
+   "kind": "resistor",
+   "value": "1k",
+   "page": "Schematic1/P1",
+   "pinCount": 2,
+   "props": {
+    "Manufacturer Part": "0603WAF1001T5E"
+   }
+  },
+  {
+   "ref": "SW1",
+   "kind": "switch",
+   "value": "TS-1088-AR02016",
+   "page": "Schematic1/P1",
+   "pinCount": 2,
+   "props": {
+    "Manufacturer Part": "TS-1088-AR02016"
+   }
+  },
+  {
+   "ref": "U1",
+   "kind": "ic",
+   "value": "STM32F103C8T6",
+   "page": "Schematic1/P1",
+   "pinCount": 48,
+   "roles": {
+    "POWER": [
+     "1",
+     "9",
+     "24",
+     "36",
+     "48"
+    ],
+    "RESET": [
+     "7"
+    ],
+    "GROUND": [
+     "8",
+     "23",
+     "35",
+     "47"
+    ],
+    "BOOT": [
+     "44"
+    ]
+   },
+   "props": {
+    "Manufacturer Part": "STM32F103C8T6"
+   }
+  },
+  {
+   "ref": "U2",
+   "kind": "ic",
+   "value": "AMS1117-3.3",
+   "page": "Schematic1/P1",
+   "pinCount": 4,
+   "roles": {
+    "GROUND": [
+     "1"
+    ],
+    "POWER": [
+     "2",
+     "3",
+     "4"
+    ]
+   },
+   "props": {
+    "Manufacturer Part": "AMS1117-3.3"
+   }
+  },
+  {
+   "ref": "Y1",
+   "kind": "crystal",
+   "value": "8MHz",
+   "page": "Schematic1/P1",
+   "pinCount": 2,
+   "roles": {
+    "XTAL_IN": [
+     "1"
+    ],
+    "XTAL_OUT": [
+     "2"
+    ]
+   },
+   "props": {
+    "Manufacturer Part": "X50328MSB2GI"
+   }
+  }
+ ],
+ "nets": [
+  {
+   "name": "GND",
+   "kind": "ground",
+   "pinCount": 22,
+   "pins": [
+    "C1-2",
+    "C10-2",
+    "C2-2",
+    "C3-2",
+    "C4-2",
+    "C5-2",
+    "C6-2",
+    "C7-2",
+    "C8-2",
+    "C9-2",
+    "D1-1",
+    "J1-20",
+    "J1-3",
+    "J2-1",
+    "J3-4",
+    "R2-2",
+    "SW1-2",
+    "U1-23",
+    "U1-35",
+    "U1-47",
+    "U1-8",
+    "U2-1"
+   ]
+  },
+  {
+   "name": "+3V3",
+   "kind": "power",
+   "pinCount": 16,
+   "pins": [
+    "C3-1",
+    "C4-1",
+    "C5-1",
+    "C6-1",
+    "C7-1",
+    "D2-2",
+    "J1-1",
+    "J3-1",
+    "J4-2",
+    "R1-1",
+    "R3-1",
+    "U1-1",
+    "U1-24",
+    "U1-36",
+    "U1-48",
+    "U1-9"
+   ]
+  },
+  {
+   "name": "NRST",
+   "kind": "signal",
+   "pinCount": 4,
+   "pins": [
+    "C8-1",
+    "R1-2",
+    "SW1-1",
+    "U1-7"
+   ]
+  },
+  {
+   "name": "VDD_LDO",
+   "kind": "power",
+   "pinCount": 4,
+   "pins": [
+    "C10-1",
+    "J4-1",
+    "U2-2",
+    "U2-4"
+   ]
+  },
+  {
+   "name": "+5V",
+   "kind": "power",
+   "pinCount": 3,
+   "pins": [
+    "C9-1",
+    "J1-2",
+    "U2-3"
+   ]
+  },
+  {
+   "name": "OSC_IN",
+   "kind": "signal",
+   "pinCount": 3,
+   "pins": [
+    "C1-1",
+    "U1-5",
+    "Y1-1"
+   ]
+  },
+  {
+   "name": "OSC_OUT",
+   "kind": "signal",
+   "pinCount": 3,
+   "pins": [
+    "C2-1",
+    "U1-6",
+    "Y1-2"
+   ]
+  },
+  {
+   "name": "PC13",
+   "kind": "signal",
+   "pinCount": 3,
+   "pins": [
+    "J1-4",
+    "R4-1",
+    "U1-2"
+   ]
+  },
+  {
+   "name": "BOOT0",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "R2-1",
+    "U1-44"
+   ]
+  },
+  {
+   "name": "NLED_PC13",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "D2-1",
+    "R4-2"
+   ]
+  },
+  {
+   "name": "NLED_PWR",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "D1-2",
+    "R3-2"
+   ]
+  },
+  {
+   "name": "PA0",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J2-2",
+    "U1-10"
+   ]
+  },
+  {
+   "name": "PA1",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J2-3",
+    "U1-11"
+   ]
+  },
+  {
+   "name": "PA10",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J1-19",
+    "U1-31"
+   ]
+  },
+  {
+   "name": "PA11",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J1-18",
+    "U1-32"
+   ]
+  },
+  {
+   "name": "PA12",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J1-17",
+    "U1-33"
+   ]
+  },
+  {
+   "name": "PA13",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J1-16",
+    "J3-2"
+   ]
+  },
+  {
+   "name": "PA14",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J1-15",
+    "J3-3"
+   ]
+  },
+  {
+   "name": "PA15",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J1-14",
+    "U1-38"
+   ]
+  },
+  {
+   "name": "PA2",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J2-4",
+    "U1-12"
+   ]
+  },
+  {
+   "name": "PA3",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J2-5",
+    "U1-13"
+   ]
+  },
+  {
+   "name": "PA4",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J2-6",
+    "U1-14"
+   ]
+  },
+  {
+   "name": "PA5",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J2-7",
+    "U1-15"
+   ]
+  },
+  {
+   "name": "PA6",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J2-8",
+    "U1-16"
+   ]
+  },
+  {
+   "name": "PA7",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J2-9",
+    "U1-17"
+   ]
+  },
+  {
+   "name": "PA8",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J2-19",
+    "U1-29"
+   ]
+  },
+  {
+   "name": "PA9",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J2-20",
+    "U1-30"
+   ]
+  },
+  {
+   "name": "PB0",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J2-10",
+    "U1-18"
+   ]
+  },
+  {
+   "name": "PB1",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J2-11",
+    "U1-19"
+   ]
+  },
+  {
+   "name": "PB10",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J2-13",
+    "U1-21"
+   ]
+  },
+  {
+   "name": "PB11",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J2-14",
+    "U1-22"
+   ]
+  },
+  {
+   "name": "PB12",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J2-15",
+    "U1-25"
+   ]
+  },
+  {
+   "name": "PB13",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J2-16",
+    "U1-26"
+   ]
+  },
+  {
+   "name": "PB14",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J2-17",
+    "U1-27"
+   ]
+  },
+  {
+   "name": "PB15",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J2-18",
+    "U1-28"
+   ]
+  },
+  {
+   "name": "PB2",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J2-12",
+    "U1-20"
+   ]
+  },
+  {
+   "name": "PB3",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J1-13",
+    "U1-39"
+   ]
+  },
+  {
+   "name": "PB4",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J1-12",
+    "U1-40"
+   ]
+  },
+  {
+   "name": "PB5",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J1-11",
+    "U1-41"
+   ]
+  },
+  {
+   "name": "PB6",
+   "kind": "signal",
+   "pinCount": 2,
+   "pins": [
+    "J1-10",
+    "U1-42"
+   ]
+  },
+  {
+   "name": "PB7",
+   "kind": "signal",
+   "pinCount": 2
+  },
+  {
+   "name": "PB8",
+   "kind": "signal",
+   "pinCount": 2
+  },
+  {
+   "name": "PB9",
+   "kind": "signal",
+   "pinCount": 2
+  },
+  {
+   "name": "PC14",
+   "kind": "signal",
+   "pinCount": 2
+  },
+  {
+   "name": "PC15",
+   "kind": "signal",
+   "pinCount": 2
+  },
+  {
+   "name": "IIC_SCL",
+   "kind": "signal",
+   "pinCount": 1
+  },
+  {
+   "name": "IIC_SDA",
+   "kind": "signal",
+   "pinCount": 1
+  }
+ ],
+ "script_findings": [
+  {
+   "rule": "L0.SINGLE_PIN_NET",
+   "severity": "warning",
+   "page": "",
+   "subject": {
+    "kind": "net",
+    "names": [
+     "IIC_SCL"
+    ],
+    "pins": [
+     "U1-34"
+    ]
+   },
+   "location": {},
+   "evidence": {
+    "pinCount": 1
+   },
+   "message": "网络 IIC_SCL 只有 1 个引脚（U1-34），疑似漏连",
+   "fix": "补全该网络的其余连接，或确认它是有意的测试点"
+  },
+  {
+   "rule": "L0.SINGLE_PIN_NET",
+   "severity": "warning",
+   "page": "",
+   "subject": {
+    "kind": "net",
+    "names": [
+     "IIC_SDA"
+    ],
+    "pins": [
+     "U1-37"
+    ]
+   },
+   "location": {},
+   "evidence": {
+    "pinCount": 1
+   },
+   "message": "网络 IIC_SDA 只有 1 个引脚（U1-37），疑似漏连",
+   "fix": "补全该网络的其余连接，或确认它是有意的测试点"
+  }
+ ],
+ "anchor_vocabulary": {
+  "refs": [
+   "C1",
+   "C10",
+   "C2",
+   "C3",
+   "C4",
+   "C5",
+   "C6",
+   "C7",
+   "C8",
+   "C9",
+   "D1",
+   "D2",
+   "J1",
+   "J2",
+   "J3",
+   "J4",
+   "R1",
+   "R2",
+   "R3",
+   "R4",
+   "SW1",
+   "U1",
+   "U2",
+   "Y1"
+  ],
+  "nets": [
+   "+3V3",
+   "+5V",
+   "BOOT0",
+   "GND",
+   "IIC_SCL",
+   "IIC_SDA",
+   "NLED_PC13",
+   "NLED_PWR",
+   "NRST",
+   "OSC_IN",
+   "OSC_OUT",
+   "PA0",
+   "PA1",
+   "PA10",
+   "PA11",
+   "PA12",
+   "PA13",
+   "PA14",
+   "PA15",
+   "PA2",
+   "PA3",
+   "PA4",
+   "PA5",
+   "PA6",
+   "PA7",
+   "PA8",
+   "PA9",
+   "PB0",
+   "PB1",
+   "PB10",
+   "PB11",
+   "PB12",
+   "PB13",
+   "PB14",
+   "PB15",
+   "PB2",
+   "PB3",
+   "PB4",
+   "PB5",
+   "PB6",
+   "PB7",
+   "PB8",
+   "PB9",
+   "PC13",
+   "PC14",
+   "PC15",
+   "VDD_LDO"
+  ]
+ },
+ "budget": {
+  "limit": 60000,
+  "used": 8883,
+  "truncated": false,
+  "degraded": false
+ },
+ "instructions": "你是硬件原理图审查员。请只依据本包内的事实作答，**只能引用 anchor_vocabulary 中列出的位号与网名**；不得引用未列出的对象，不得臆测未提供的信息。每条结论必须给出 anchors（至少一个 ref 或 net），否则会被丢弃。不要重复 script_findings 里已列出的问题。"
+}

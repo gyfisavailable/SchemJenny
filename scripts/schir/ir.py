@@ -1,0 +1,452 @@
+"""SchemJenny — 中立中间表示（IR）构建
+
+为什么需要 IR：EDA 的图元模型 ≠ 电气模型。改版必须在**电气层**思考
+（这条网连了谁），却必须在**图元层**落地（这根导线画在哪）。IR 是两者之间的桥。
+
+四张表：
+  parts      器件（含位号、值、位置、旋转、绝对引脚坐标）
+  nets       网络（网名 -> 引脚集合，求解器产出）
+  primitives 图元（WIRE / LINE / ATTR ...，0-diff 比对的原子单位）
+  constraints 约束（本期预留：差分对 / 等长 / 锁定标记）
+
+三条实测得出的硬规则：
+  1. 必须按 DOCHEAD 切分子文档（一个 .esch2 里可有 39 个内嵌文档）
+  2. 位号只取 parentId 非空的 Designator 属性（符号库里的 `Q?` 占位符要过滤）
+  3. 器件三分类：引脚数 0=图框、1=电源旗标、>=2=真器件
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+import re
+from typing import Any, Iterable
+
+from . import logdoc
+from .project import PageRef, Project
+
+# 原理图坐标单位 = 10 mil
+MIL_PER_UNIT = 10.0
+
+
+@dataclass(slots=True)
+class Pin:
+    number: str
+    name: str
+    x: float
+    y: float
+    pin_type: str | None = None
+    local_id: str | None = None
+    primitive_id: str = ""      # 复合 id：<器件 id>-<引脚局部 id>
+
+    @property
+    def xy(self) -> tuple[float, float]:
+        return (self.x, self.y)
+
+    @property
+    def is_nc_name(self) -> bool:
+        """引脚名是否表示 No-Connect。
+
+        实测：CS1238 的 3 个 NC 脚 `Pin Type` 也是 `Undefined`，文件里没有专门的
+        NC 标记图元，只能按引脚名判定。命名变体包括 NC / N.C. / N/C / NC1 / NC_1。
+        """
+        import re
+
+        return bool(re.fullmatch(r"(NC|N\.?C\.?|N/C)[-_]?\d*", (self.name or "").strip(), re.I))
+
+
+@dataclass(slots=True)
+class Part:
+    ref: str                    # 位号（C10 / J1 / Q3）；图框为空串
+    value: str                  # 值 / 名称（22uF / +12V）
+    part_id: str
+    x: float
+    y: float
+    rotation: float
+    mirror: bool
+    kind: str                   # 'component' | 'flag' | 'sheet'
+    pins: list[Pin] = field(default_factory=list)
+    page: str = ""
+    primitive_id: str = ""      # 文件里 COMPONENT 记录的 id，用于问题定位
+    properties: dict[str, Any] = field(default_factory=dict)   # 全量属性（Footprint/LCSC/...）
+
+    @property
+    def is_flag(self) -> bool:
+        return self.kind == "flag"
+
+    @property
+    def is_real(self) -> bool:
+        return self.kind == "component"
+
+    def prop(self, key: str) -> str:
+        val = self.properties.get(key)
+        return str(val) if val is not None else ""
+
+
+@dataclass(slots=True)
+class Wire:
+    """一根导线（WIRE 组）。
+
+    存**真实线段**而不是折线：导线可以分叉（T 型），单条折线表达不了。
+    连通性只依赖顶点集合，因此分叉不影响求解；但改版写入必须按真实线段操作。
+    """
+
+    id: str
+    net: str | None
+    segments: list[tuple[tuple[float, float], tuple[float, float]]]
+    page: str = ""
+
+    @property
+    def vertices(self) -> set[tuple[float, float]]:
+        out: set[tuple[float, float]] = set()
+        for a, b in self.segments:
+            out.add(a)
+            out.add(b)
+        return out
+
+    @property
+    def is_branching(self) -> bool:
+        """顶点度数 >2 即分叉（T 型并入）。"""
+        degree: dict[tuple[float, float], int] = {}
+        for a, b in self.segments:
+            degree[a] = degree.get(a, 0) + 1
+            degree[b] = degree.get(b, 0) + 1
+        return any(d > 2 for d in degree.values())
+
+
+@dataclass
+class SchematicIR:
+    project: Project
+    parts: list[Part] = field(default_factory=list)
+    wires: list[Wire] = field(default_factory=list)
+    nets: dict[str, list[Pin]] = field(default_factory=dict)
+    stats: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def real_parts(self) -> list[Part]:
+        return [p for p in self.parts if p.is_real]
+
+    @property
+    def flags(self) -> list[Part]:
+        return [p for p in self.parts if p.is_flag]
+
+    def part_by_ref(self, ref: str) -> Part | None:
+        for p in self.parts:
+            if p.ref == ref:
+                return p
+        return None
+
+
+# ---------------------------------------------------------------------------
+# 几何变换
+# ---------------------------------------------------------------------------
+
+def transform_point(
+    px: float, py: float, ox: float, oy: float, rotation: float, mirror: bool
+) -> tuple[float, float]:
+    """把符号内的相对引脚坐标变换到图页绝对坐标。
+
+    约定（实测校验）：先按 isMirror 镜像 x，再**逆时针**旋转 rotation 度，最后平移。
+    C10 校验：(-15,0) rot=270 -> (0,15)，加 (585,290) -> (585,305)，与 EDA API 一致。
+    """
+    if mirror:
+        px = -px
+    rad = math.radians(rotation)
+    cos_r, sin_r = math.cos(rad), math.sin(rad)
+    rx = px * cos_r - py * sin_r
+    ry = px * sin_r + py * cos_r
+    return (ox + rx, oy + ry)
+
+
+def _round(v: float) -> float:
+    """坐标归一到 0.5 单位网格，消除浮点噪声（原理图本身以 10mil 为格）。"""
+    return round(v * 2) / 2
+
+
+# ---------------------------------------------------------------------------
+# 索引构建
+# ---------------------------------------------------------------------------
+
+@dataclass(slots=True)
+class _PinDef:
+    local_id: str
+    x: float
+    y: float
+    number: str
+    name: str
+    pin_type: str | None
+
+
+def _build_part_pin_index(blocks: Iterable[logdoc.DocBlock]) -> dict[str, list[_PinDef]]:
+    """从全部内嵌文档里收集 符号 -> 引脚定义。
+
+    ⚠️ **必须按符号文档 uuid 建索引，不能按 partId。**
+
+    实测：同一工程里 4 个不同的 SYMBOL 块共用同一个 `partId`
+    （`pid8a0e77bacb214e`：图框 0 脚、AMS1117 4 脚、两个网络旗标各 1 脚）。
+    按 partId 索引会把它们混成一个"6 脚符号"，给 AMS1117 凭空多出两个幻影引脚。
+
+    同时保留 partId 索引作为兜底：老工程（v2.0 迁移）里 partId 就是符号名，
+    且部分器件可能缺 `Symbol` 属性。
+    """
+    index: dict[str, list[_PinDef]] = {}
+    for block in blocks:
+        state = block.state()
+        attrs_by_parent: dict[str, dict[str, Any]] = {}
+        for (typ, ident), val in state.items():
+            if typ != "ATTR" or not isinstance(val, dict):
+                continue
+            parent = val.get("parentId")
+            if not parent:
+                continue
+            attrs_by_parent.setdefault(parent, {})[val.get("key", "")] = val.get("value")
+
+        pins: list[_PinDef] = []
+        part_ids: set[str] = set()
+        for (typ, ident), val in state.items():
+            if typ != "PIN" or not isinstance(val, dict):
+                continue
+            part_id = val.get("partId")
+            if part_id:
+                part_ids.add(part_id)
+            attrs = attrs_by_parent.get(ident, {})
+            pins.append(
+                _PinDef(
+                    local_id=ident or "",
+                    x=float(val.get("x") or 0),
+                    y=float(val.get("y") or 0),
+                    number=str(attrs.get("Pin Number", "")),
+                    name=str(attrs.get("Pin Name", "")),
+                    pin_type=attrs.get("Pin Type"),
+                )
+            )
+
+        if not pins:
+            continue
+        # 主索引：符号文档 uuid
+        if block.uuid:
+            index[block.uuid] = pins
+        # 兜底索引：partId（只在 uuid 缺失时写入，避免覆盖真正的符号定义）
+        for pid in part_ids:
+            index.setdefault(pid, pins)
+    return index
+
+
+def _classify_component(attrs: dict[str, Any], symbol_pins: int = 0) -> str:
+    """按属性判定器件类型。
+
+    ⚠️ **不能用 partId 或引脚数直接判定**：实测发现同一工程里 24 个电源旗标与 1 个图框
+    共用同一个 partId（`pid8a0e77bacb214e`），按 partId 分类会把它们全判成真器件。
+
+    ⚠️ **也不能用值的真假判定**：位号被清空（值为 `""`）的器件仍然是器件，
+    只是"未赋值"——按真值判断会被误判成图框，连带 `NO_DESIGNATOR` 永远不触发。
+
+    判据（按优先级）：
+
+      1. 有 ``Global Net Name`` 键        -> 电源旗标
+      2. 有 ``Designator`` 键            -> 真器件
+      3. 只有 ``Name``、且符号恰好 1 个脚 -> **另一种编码的电源旗标**
+         （SGM5100 工程就是这种：旗标只有 Name，没有 Global Net Name。
+          漏判会让"引脚正好落在旗标上"的连线被误报成悬空）
+      4. 其余                             -> 图框 / 纯图形
+    """
+    if "Global Net Name" in attrs:
+        return "flag"
+    if "Designator" in attrs:
+        return "component"
+    if symbol_pins == 1 and str(attrs.get("Name") or "").strip():
+        return "flag"
+    return "sheet"
+
+
+_TEMPLATE_RE = re.compile(r"^=\{\s*([^}]+?)\s*\}$")
+
+
+def _resolve_value(attrs: dict[str, Any]) -> str:
+    """解析器件"值"。
+
+    值有三种存法，都必须覆盖（实测每块工程都可能混用）：
+
+    1. ``Name`` 直接就是值：``"22uF"``
+    2. ``Name`` 是变量模板，真值在对应属性里：``Name="={Value}"`` + ``Value="100nF"``
+    3. **``Name`` 为空**，真值只在 ``Value`` 里：``Name=None`` + ``Value="20k"``
+
+    第 3 种最容易漏 —— 漏了会让整块板子的阻容值全部读成空，
+    连带所有去耦/上拉检查都变成"无法核对"。
+    """
+    name = str(attrs.get("Name") or "").strip()
+
+    m = _TEMPLATE_RE.match(name)
+    if m:
+        key = m.group(1)
+        for candidate in (key, "Value", "Comment", "Manufacturer Part", "LCSC Part Name"):
+            val = attrs.get(candidate)
+            if val not in (None, ""):
+                return str(val)
+        return ""
+
+    if name:
+        return name
+
+    # Name 缺失：退回 Value / Comment / LCSC 名称
+    for candidate in ("Value", "Comment", "LCSC Part Name"):
+        val = attrs.get(candidate)
+        if val not in (None, ""):
+            return str(val)
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# 主构建流程
+# ---------------------------------------------------------------------------
+
+def build_ir(project: Project, pages: Iterable[PageRef] | None = None) -> SchematicIR:
+    """构建整工程的 IR（逐页遍历后合并，不假设单页）。"""
+    ir = SchematicIR(project=project)
+    targets = list(pages) if pages is not None else project.pages
+
+    total_blocks = 0
+    for page in targets:
+        records = logdoc.load_records(page.path)
+        blocks = logdoc.split_documents(records)
+        total_blocks += len(blocks)
+        pin_index = _build_part_pin_index(blocks)
+
+        for block in logdoc.page_blocks(blocks):
+            _consume_page(ir, page, block.state(), pin_index)
+
+    ir.stats = {
+        "pages": len(targets),
+        "doc_blocks": total_blocks,
+        "parts_total": len(ir.parts),
+        "parts_real": len(ir.real_parts),
+        "parts_flag": len(ir.flags),
+        "parts_sheet": len([p for p in ir.parts if p.kind == "sheet"]),
+        "wires": len(ir.wires),
+        "wires_branching": len([w for w in ir.wires if w.is_branching]),
+        "segments": sum(len(w.segments) for w in ir.wires),
+        "pins": sum(len(p.pins) for p in ir.parts),
+    }
+    return ir
+
+
+def _consume_page(
+    ir: SchematicIR,
+    page: PageRef,
+    state: dict[tuple[str | None, str | None], Any],
+    pin_index: dict[str, list[_PinDef]],
+) -> None:
+    # ---- 属性反查表：parentId -> {key: value} -----------------------------
+    attrs: dict[str, dict[str, Any]] = {}
+    for (typ, ident), val in state.items():
+        if typ != "ATTR" or not isinstance(val, dict):
+            continue
+        parent = val.get("parentId")
+        if not parent:
+            continue
+        attrs.setdefault(parent, {})[val.get("key", "")] = val.get("value")
+
+    # ---- 器件 -------------------------------------------------------------
+    for (typ, ident), val in state.items():
+        if typ != "COMPONENT" or not isinstance(val, dict):
+            continue
+        part_id = val.get("partId") or ""
+        own = attrs.get(ident or "", {})
+
+        # 先按符号 uuid 取引脚定义（缺失时退回 partId），再据此分类
+        symbol_key = str(own.get("Symbol") or "")
+        pin_defs = pin_index.get(symbol_key) if symbol_key else None
+        if pin_defs is None:
+            pin_defs = pin_index.get(part_id, [])
+        kind = _classify_component(own, len(pin_defs))
+
+        # 位号：只认 parentId 指向本器件的 Designator（符号库里的 Q?/U? 已天然排除）
+        ref = str(own.get("Designator") or "")
+        value = _resolve_value(own) if kind != "flag" else str(
+            own.get("Global Net Name") or _resolve_value(own) or ""
+        )
+
+        ox = float(val.get("x") or 0)
+        oy = float(val.get("y") or 0)
+        rot = float(val.get("rotation") or 0)
+        mirror = bool(val.get("isMirror"))
+
+        if kind == "flag":
+            # 电源旗标的连接点就是元件坐标本身（实测 24/24 落在导线顶点上）
+            pins = [
+                Pin(
+                    number="1",
+                    name=value,
+                    x=_round(ox),
+                    y=_round(oy),
+                    primitive_id=f"{ident}-1" if ident else "",
+                )
+            ]
+        elif kind == "sheet":
+            pins = []
+        else:
+            pins = []
+            for pd in pin_defs:
+                ax, ay = transform_point(pd.x, pd.y, ox, oy, rot, mirror)
+                pins.append(
+                    Pin(
+                        number=pd.number,
+                        name=pd.name,
+                        x=_round(ax),
+                        y=_round(ay),
+                        pin_type=pd.pin_type,
+                        local_id=pd.local_id,
+                        primitive_id=f"{ident}-{pd.local_id}" if ident and pd.local_id else "",
+                    )
+                )
+
+        ir.parts.append(
+            Part(
+                ref=ref,
+                value=value,
+                part_id=part_id,
+                x=ox,
+                y=oy,
+                rotation=rot,
+                mirror=mirror,
+                kind=kind,
+                pins=pins,
+                page=page.key,
+                primitive_id=ident or "",
+                properties=dict(own),
+            )
+        )
+
+    # ---- 导线 -------------------------------------------------------------
+    lines_by_group: dict[str, list[dict]] = {}
+    for (typ, ident), val in state.items():
+        if typ == "LINE" and isinstance(val, dict):
+            group = val.get("lineGroup")
+            if group:
+                lines_by_group.setdefault(group, []).append(val)
+
+    for (typ, ident), val in state.items():
+        if typ != "WIRE" or not isinstance(val, dict) or not ident:
+            continue
+        segs = lines_by_group.get(ident, [])
+        net = attrs.get(ident, {}).get("NET")
+        ir.wires.append(
+            Wire(
+                id=ident,
+                net=str(net) if net else None,
+                segments=_segments_from_lines(segs),
+                page=page.key,
+            )
+        )
+
+
+def _segments_from_lines(lines: list[dict]) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """把同组的 LINE 记录转成真实线段（保留分叉，不做折线串接）。"""
+    out: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for seg in lines:
+        a = (_round(float(seg.get("startX") or 0)), _round(float(seg.get("startY") or 0)))
+        b = (_round(float(seg.get("endX") or 0)), _round(float(seg.get("endY") or 0)))
+        if a == b:
+            continue
+        out.append((a, b))
+    return out

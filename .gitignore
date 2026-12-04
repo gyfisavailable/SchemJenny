@@ -1,0 +1,26 @@
+# 构建产物
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 内部工作记录（不属于项目源码）
+.workbuddy/
+
+# W1 探底过程的临时产物：大体积原始转储、试验用工程副本
+# 结论已沉淀到 docs/W1-探底报告.md，只保留 API 调用片段作证据
+probe/*.json
+probe/*.esch2
+probe/*.txt
+probe/TestProj/
+probe/*.py
+
+# 体检产物（每次运行都会重新生成）
+*.report.json
+cards_draft.json
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,44 @@
+"""SchemJenny — AI 原理图设计助手
+
+面向既有工程的原理图**改版**与**自检**。
+
+    from schir import Project, build_ir, solve
+
+    proj = Project.open("MyBoard/MyBoard.eprj3")
+    ir = build_ir(proj)
+    netlist = solve(ir)
+
+三层能力：
+    L1 读得懂   logdoc + project + ir   —— 把"人画的图"变成"机器可推理的结构"
+    L2 改得准   （W3+）变更规划 + 影响传播 + 约束锁定
+    L3 证得清   conn + verify            —— 让"我没碰别的"成为可复核结论
+"""
+
+from .logdoc import DocBlock, Record, iter_records, load_records, reduce_records, split_documents
+from .project import PageRef, Project, UniversalSettings
+from .ir import Part, Pin, SchematicIR, Wire, build_ir, transform_point
+from .conn import Netlist, compare, compare_partitions, solve
+
+__all__ = [
+    "DocBlock",
+    "Record",
+    "iter_records",
+    "load_records",
+    "reduce_records",
+    "split_documents",
+    "PageRef",
+    "Project",
+    "UniversalSettings",
+    "Part",
+    "Pin",
+    "SchematicIR",
+    "Wire",
+    "build_ir",
+    "transform_point",
+    "Netlist",
+    "solve",
+    "compare",
+    "compare_partitions",
+]
+
+__version__ = "0.1.0"
