@@ -24,3 +24,5 @@ cards_draft.json
 .idea/
 .DS_Store
 Thumbs.db
+
+push.bat
