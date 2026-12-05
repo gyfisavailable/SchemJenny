@@ -7,13 +7,12 @@ __pycache__/
 # 内部工作记录（不属于项目源码）
 .workbuddy/
 
-# W1 探底过程的临时产物：大体积原始转储、试验用工程副本
-# 结论已沉淀到 docs/W1-探底报告.md，只保留 API 调用片段作证据
-probe/*.json
-probe/*.esch2
-probe/*.txt
-probe/TestProj/
-probe/*.py
+# 非 Skill 运行所需的本地开发资料：保留在本地，不随 Skill 分发
+docs/
+tests/
+fixtures/
+probe/
+scripts/push_via_api.py
 
 # 体检产物（每次运行都会重新生成）
 *.report.json
@@ -24,5 +23,8 @@ cards_draft.json
 .idea/
 .DS_Store
 Thumbs.db
+
+# 本地打包产物
+dist/
 
 push.bat

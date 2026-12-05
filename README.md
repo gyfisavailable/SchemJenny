@@ -1,268 +1,144 @@
 # SchemJenny
 
-> 面向既有工程的原理图**改版**与**自检**助手。
-> 给 AI 一个已有的硬件设计，它要能读懂、改对、并证明自己没碰坏别的地方。
+> 面向立创EDA专业版（LCEDA Pro）的原理图**只读体检** Skill。
+> 看得懂、查得出、证得清：先找问题，再证明其余没被动过。
 
----
+SchemJenny 是一个可直接安装的 WorkBuddy Skill。它解析 `.eprj3` 工程，从文件重建网表，按三层规则检查原理图，并支持“AI 审查包 + 锚点校验”的语义审查闭环。
 
-## 这是什么
+当前版本只做体检，不修改工程，也不做 PCB。
 
-电子工程师改板子的流程，二十年来没变过：打开图 → 找到要改的地方 → 挪线 → 重新连线 → 心里默念"我没碰坏别的" → 出图。
+## 能查什么
 
-**最后那句默念，是整个流程里唯一没有工具支撑的环节。**
+| 层 | 回答的问题 | 依据 | 结论 |
+|---|---|---|---|
+| L0 结构 | 真的连上了吗 | 几何 + 从文件重建的网表 | 确定性 error |
+| L1 电气常识 | 符合通用设计惯例吗 | 去耦、上拉、复位、LED、电源规则 | 启发式 warning |
+| L2 器件契约 | 符合这颗芯片的要求吗 | 器件知识卡（来自手册） | 按卡片可信度分级 |
+| AI 语义审查 | 有没有脚本表达不了的异常 | 审查包 + 锚点校验 | 候选问题，需人工确认 |
 
-SchemJenny 想补的就是这一环。它不是"AI 一键生成原理图"——那条路既不可靠也不稀缺。它做的是：
+典型能力：
 
-1. **读得懂**：把 `.eprj3` 工程解析成机器可推理的结构（器件、网络、图元）
-2. **查得出**：三层检查——连通性、电气常识、器件契约
-3. **改得准**：在电气层思考，在图元层落地，只做最小追加写入
-4. **证得清**：让"我没碰别的"变成可复核的结论，而不是口头保证
+- 发现 10mil 假连接、引脚落在导线中段、悬空引脚、死路导线。
+- 发现网络冲突、电源短路、重复位号、NC 脚被误接。
+- 检查去耦电容、I2C 上拉、RESET/BOOT、LED 限流、电源是否有源。
+- 按芯片手册检查 `SHDN`、`EN`、`NRST`、`BOOT0`、`VOUT` 电容、分压档位等器件契约。
+- 让 AI 只读结构化审查包，结论必须锚定真实位号/网名，编造内容会被拦截。
 
----
+## 安装
 
-## 为什么值得做
+把仓库放到 WorkBuddy 的用户技能目录，确保 `SKILL.md` 位于目录根部：
 
-### 现有 ERC 查不出"看着连了其实没连"
-
-原理图里最常见的隐性缺陷，是**几何上差一点点**的连接：
-
-- 引脚和导线端点相距 **10 mil**——400% 缩放下肉眼难辨
-- 引脚落在导线**中段**——EDA 规则里导线穿过连接点**不算连通**
-
-这类错误 ERC 查不出来，因为 ERC 信任网表；人也很难看出来，因为图上"看着是连着的"。
-
-本项目的做法是**从文件重建网表**，再用官方网表逐网逐脚比对。在真实工程上做到过：
-
-```
-连通分量：求解 25 / 官方 25 / 一致 25
+```bash
+git clone https://github.com/gyfisavailable/SchemJenny.git ~/.workbuddy/skills/schemjenny
 ```
 
-### 现有工具不懂"这颗芯片的要求"
+Windows 默认位置：
 
-去耦、上拉、限流这些通用规则能覆盖 80% 的问题，但覆盖不了芯片特有的约束。真实例子：
-
-> 某 ADC 的 `SHDN` 是高有效关断，被 10k 上拉到 3V3。
-> **连通性完全正确**——没有悬空、没有冲突、没有单端网。但芯片一直处于 nap 模式（约 6mW），根本没在转换。
-
-`SHDN` 的极性还能从引脚名推，但「REFH 需要多大驱动能力」「VOUT 需要多大电容」必须看手册。
-
-所以本项目引入**器件知识卡**：每颗常用芯片一张 JSON，把手册里的约束变成可执行、可累积、可评审的检查条款。
-
----
-
-## 架构
-
-```
-.eprj3 工程文件
-      │
-      ▼
-┌─────────────────────────────────────────────┐
-│ ① 解析层   logdoc / project / ir            │
-│    行式日志 → 状态还原 → IR 四表             │
-└─────────────────────────────────────────────┘
-      │
-      ▼
-┌─────────────────────────────────────────────┐
-│ ② 语义层   semantics                        │
-│    引脚角色 / 器件类型 / 值解析              │
-└─────────────────────────────────────────────┘
-      │
-      ├──────────────┬──────────────┐
-      ▼              ▼              ▼
-┌───────────┐ ┌───────────┐ ┌───────────────┐
-│ ③ L0 结构 │ │ ④ L1 常识 │ │ ⑤ L2 器件契约 │
-│  零误报   │ │  启发式   │ │  知识卡驱动   │
-│  error    │ │  warning  │ │  按卡可信度   │
-└───────────┘ └───────────┘ └───────────────┘
-      │              │              │
-      └──────────────┴──────────────┘
-                     │
-                     ▼
-┌─────────────────────────────────────────────┐
-│ ⑥ 审查包 → AI 语义审查 → 锚点校验           │
-│    AI 只出候选问题，每条必须锚定真实图元     │
-└─────────────────────────────────────────────┘
-                     │
-                     ▼
-              体检报告（JSON + Markdown）
+```text
+C:\Users\<用户名>\.workbuddy\skills\schemjenny\
 ```
 
-### 为什么 AI 要和脚本分层
-
-脚本覆盖不了所有情形，但 AI 会编。所以：
-
-- **AI 不读原始文件，读审查包**——输入有界，词汇受控（白名单列出可引用的位号与网名）
-- **每条结论必须锚定真实图元**——引用不存在的位号/网名直接丢弃
-- **AI 结论与脚本结论分层展示**——脚本计入验收指标，AI 标注"需人工确认"
-
-实测：AI 出 5 条结论 → 采纳 3、丢弃 1（编造的）、去重 1。
-
----
+依赖：**Python 3.10+，只用标准库**，无需安装第三方包。安装后重新加载/重启 WorkBuddy。
 
 ## 快速开始
 
-零第三方依赖，只用 Python 标准库。
-
 ```bash
-# 体检（只读，不修改任何文件）
+# 基础体检（只读）
 python scripts/schcheck.py <工程.eprj3>
 
-# 输出 Markdown / JSON 报告
-python scripts/schcheck.py <工程.eprj3> --md report.md --json report.json
+# 输出 JSON + Markdown 报告
+python scripts/schcheck.py <工程.eprj3> --json report.json --md report.md
 
-# 列出缺少知识卡的芯片，并生成填写骨架
-python scripts/schcheck.py <工程.eprj3> --list-missing
+# 只跑 L0 结构层
+python scripts/schcheck.py <工程.eprj3> --l0-only
 
-# 交 SMT 贴片前：把"标注值与料号不符"升为警告
+# 交 SMT 前：把标注值与料号不符升为警告
 python scripts/schcheck.py <工程.eprj3> --bom-mode smt
 ```
 
-### 与官方网表比对（G1 验收）
+在 WorkBuddy 中使用时，建议给脚本绝对路径，例如：
 
 ```bash
-python tests/verify_g1.py <工程.eprj3> <官方网表.net>
+python "C:/Users/<用户名>/.workbuddy/skills/schemjenny/scripts/schcheck.py" "D:/board/board.eprj3"
 ```
 
----
+## AI 语义审查
 
-## 检查能力
+不要让 AI 直接读原始 `.esch2`。使用审查包：
 
-### L0 结构层（零误报，error 级）
+```bash
+# 1. 导出有界、词汇受控的审查包
+python scripts/schcheck.py <工程.eprj3> --packet packet.json
 
-| 规则 | 判据 |
-|---|---|
-| `PIN_ON_SEGMENT` | 引脚落在导线**中段**（EDA 规则中不算连通） |
-| `NEAR_MISS` | 悬空引脚 ≤50 mil 内有导线端点 |
-| `FLOATING_PIN` | 引脚未连接，或只连到一段死路导线 |
-| `NET_CONFLICT` / `POWER_SHORT` | 同一连通分量出现多个网名 |
-| `ORPHAN_PART` | 器件全部引脚悬空 |
-| `DUP_DESIGNATOR` / `NO_DESIGNATOR` | 位号重复 / 未赋值 |
-| `NC_CONNECTED` | 标为 NC 的引脚却接了线 |
-| `SINGLE_PIN_NET` | 有名网络只有 1 个引脚 |
-| `DANGLING_WIRE` / `UNNAMED_NET` | 无名悬空导线 / 无名网络 |
+# 2. 让 AI 只根据 packet.json 产出 findings.json
+#    每条结论必须带 anchors.refs / anchors.nets
 
-### L1 电气常识（warning 级）
+# 3. 合并并做锚点校验
+python scripts/schcheck.py <工程.eprj3> \
+  --ai-findings findings.json --json report.json --md report.md
+```
 
-| 规则 | 判据 |
-|---|---|
-| `DECOUPLING_MISSING` | IC 电源脚所在网络无 ≥10nF 且接地的电容 |
-| `I2C_NO_PULLUP` | I2C 网络无上拉电阻 |
-| `RESET_BOOT_FLOATING` | RESET/BOOT 网络无上下拉 |
-| `LED_NO_RESISTOR` | LED 非地网络无电阻且无驱动 |
-| `POWER_NET_NO_SOURCE` | 电源网络无连接器/稳压器输出 |
-| `CONTROL_PIN_HELD_OFF` | 控制脚被固定在"关断/复位"状态 |
-| `VALUE_MISMATCH` | 原理图标注值与所选料号不符（按用途分级） |
+AI 结论分三种结果：`accepted`（候选，需人工确认）、`rejected`（编造/缺锚点/规则非法）、`duplicate`（与脚本重复）。只有通过锚点校验的结论才会进入报告。
 
-### L2 器件契约（知识卡驱动）
-
-| 条款 | 含义 |
-|---|---|
-| `control_level` | 引脚必须处于指定电平 |
-| `level_ratio` | 引脚分压比必须落在允许档位（如 MODE 只允许 0/⅓/⅔/1 VDD） |
-| `pull` | 引脚需要上拉或下拉 |
-| `decoupling` | 引脚网络需要 ≥min 的电容接到指定网络 |
-| `pin_to_pin` | 同芯片两脚必须同网 |
-| `no_connect` | 引脚必须悬空 |
-
-**卡片可信度直接决定结论严重度**：已复核 + 高置信 → `error`；未复核或低置信 → 仅提示。
-
----
+详细格式见 [`references/ai-review.md`](references/ai-review.md)。
 
 ## 器件知识卡
 
-一个 JSON 一张卡，放在 `scripts/schir/cards/`：
-
-```json
-{
-  "part": "SGM5100",
-  "aliases": ["SGM5100XTVJ32G/TR"],
-  "reviewed": true,
-  "confidence": "high",
-  "sources": ["SGM5100/SGM5101 Datasheet, PIN DESCRIPTION 第 3-4 页"],
-  "pins": { "SHDN": {"function": "shutdown", "active": "high"} },
-  "requirements": [
-    {"kind": "control_level", "pin": "SHDN", "expect": "low", "confidence": "high",
-     "why": "SHDN=1 时进入 nap/sleep 模式且输出高阻，正常工作须接 GND"}
-  ]
-}
-```
-
-### 遇到没见过的芯片
+L2 的检查条款来自 JSON 知识卡，放在 `scripts/schir/cards/`。遇到没见过的芯片：
 
 ```bash
 python scripts/schcheck.py <工程.eprj3> --list-missing
 ```
 
-会列出缺卡的芯片（带手册链接）并生成骨架，把 `TBD` 填掉、复核后置 `reviewed: true` 即可生效。
+脚本会列出缺卡芯片并生成 `cards_draft.json`。按手册填写后，人工复核并置 `reviewed: true`，下次体检自动生效。
 
-详见 [`docs/器件知识卡.md`](docs/器件知识卡.md)。
+当前内置：`SGM5100`、`STM32F103C8T6`、`TPS7A2033`、`ADA4937-1`、`LD39050`。
 
----
+卡片规范、严重度映射与填卡原则见 [`references/device-cards.md`](references/device-cards.md)。
 
-## 测试
+## 结果怎么读
 
-```bash
-python tests/test_ir.py        <工程.eprj3> <官方网表.net>   # 解析 + 网表重建
-python tests/test_l0.py        <工程.eprj3>                 # L0 基线 + 10 类注入
-python tests/test_l1.py        <工程.eprj3>                 # L1 基线 + 6 类注入
-python tests/test_semantics.py <工程.eprj3>...              # 值解析 / 引脚角色 / 器件类型
-python tests/test_packet.py    <工程.eprj3>                 # 审查包 + 锚点校验
-python tests/test_cards.py     <工程.eprj3>...              # 知识卡 + L2
-```
+- **error**：优先修。L0 是几何/网表确定性问题；L2 是已复核知识卡明确违反手册要求。
+- **warning**：逐条确认。L1 是通用启发式，可能因设计意图而合法。
+- **info**：提示性信息。例如手工焊接模式下的“标注值与料号不符”只是 BOM 风险，不是电气缺陷。
+- **AI accepted**：候选问题，必须人工确认，不计入确定性验收指标。
 
-**注入测试是核心验收手段**：规则"跑出 0 条"不能证明它对，可能是规则根本没生效。所以每条规则都必须有一个注入用例把它打醒。
+两个容易误解的结论：
 
----
+- `VALUE_MISMATCH` 不是电气缺陷，是 BOM 风险。手工焊接默认只给 info，交 SMT 时用 `--bom-mode smt` 升为 warning。
+- `DECOUPLING_UNVERIFIABLE` 表示“电容存在但容值没填，无法核对”，不是“缺少电容”。
 
-## 当前状态
+## 边界
 
-| 能力 | 状态 |
-|---|---|
-| 文件解析 + 网表重建（纯文件，零 API） | ✅ 真实双页工程 25/25 分区与官方网表一致 |
-| L0 结构层 | ✅ 10 类注入全检出，真板零误报 |
-| L1 电气常识 | ✅ 6 类注入全检出 |
-| L2 器件契约 | ✅ 5 张知识卡，缺卡工作流可用 |
-| AI 语义审查 | ✅ 审查包 + 锚点校验，编造结论可拦截 |
-| 改版写入（revise） | ⏳ 未开始 |
-| 自检→改版→复验 闭环 | ⏳ 未开始 |
-
-已在三块真实工程上验证：模拟板（42 器件）、STM32 数字板（24 器件）、SGM5100 ADC 板（42 器件）。
-
----
-
-## 设计取舍
-
-**不做全自动 PDF 手册解析。** 工程量大、可靠性差、维护是噩梦。改为"每颗芯片一张可评审的卡"，增量积累。
-
-**不用 partId 做主键。** 实测同一工程里 4 个不同符号共用同一个 `partId`，只有符号文档的 uuid 稳定。
-
-**不是所有"不一致"都是缺陷。** 比如「原理图标注值与料号不符」——它常常是"复制已有器件再改值"的设计习惯残留，手工焊接无害，交 SMT 才致命。所以按用途分级，而不是一刀切报警。
-
-**兜底逻辑给的是猜测，不是事实。** 当真实数据可得时，兜底必须让位。
-
----
+- 只支持立创EDA专业版 `.eprj3` 工程，不支持 Altium / KiCad。
+- 只读，不修改工程文件；当前没有自动改版/写入能力。
+- 只做原理图，不做 PCB、SI/PI、热设计或 EMC 仿真。
+- 没有知识卡的芯片只做 L0/L1，L2 会提示缺卡。
+- AI 只出候选问题，不替代确定性规则，也不替代人工评审。
 
 ## 目录结构
 
-```
+```text
+SKILL.md                     Skill 入口与工作流
+README.md                    安装与简介
+LICENSE                      MIT
 scripts/
-  schcheck.py          体检 CLI
-  schir/
-    logdoc.py          .eprj3 行式日志解析 + 状态还原
-    project.py         工程索引 / 图页发现 / UNIVERSAL 配置
-    ir.py              中立中间表示（器件 / 引脚 / 导线 / 属性）
-    conn.py            连接性求解（引脚为中心）
-    semantics.py       引脚角色 / 器件类型 / 值解析
-    packet.py          审查包（给 AI 的结构化摘要）
-    anchor.py          AI 结论的锚点校验
-    cards.py           器件知识卡加载 / 匹配 / 骨架生成
-    checks/
-      l0.py            L0 结构层规则
-      l1.py            L1 电气常识规则
-      l2.py            L2 器件契约规则
-      report.py        报告输出
-    cards/             知识卡（每颗芯片一个 JSON）
-tests/                 六套测试
-docs/                  设计文档与验收记录
-fixtures/              网表基准与 AI 结论样例
+  schcheck.py                体检 CLI
+  schir/                     解析、IR、网表、语义、规则、知识卡
+    cards/                   内置器件知识卡
+references/
+  device-cards.md            知识卡规范
+  ai-review.md               审查包与锚点校验格式
 ```
+
+## 设计取舍
+
+- **从文件重建网表，而不是信任 ERC**：几何上差一点点的连接，ERC 查不出来。
+- **不把“不一致”都当缺陷**：标注值与料号不符常常是复制器件的设计习惯残留，按 hand/smt 分级。
+- **AI 不读原始文件**：审查包有界、词汇受控；结论必须锚定真实图元。
+- **知识卡增量积累**：不追求全自动 PDF 解析，每颗芯片一张可评审的卡。
+- **不假装知道**：没有卡、没有手册依据时，只提示，不判死。
+
+## License
+
+MIT
