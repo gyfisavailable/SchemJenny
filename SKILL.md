@@ -1,15 +1,15 @@
 ---
 name: schemjenny
-description: "Audit LCEDA Pro (立创EDA专业版) .eprj3 schematic projects for connectivity defects, electrical design issues, and device-specific requirements. This skill should be used when the user asks for 原理图体检 / 自检 / 审查 / 找错, floating pins, net conflicts, decoupling, I2C pull-ups, reset/BOOT, LED current limiting, AI semantic review with anchor validation, or creating and updating device knowledge cards from datasheets."
+description: "Audit and safely fix LCEDA Pro (立创EDA专业版) .eprj3 schematic projects for connectivity defects, electrical design issues, and device-specific requirements. This skill should be used when the user asks for 原理图体检 / 自检 / 审查 / 找错, floating pins, net conflicts, decoupling, I2C pull-ups, reset/BOOT, LED current limiting, AI semantic review with anchor validation, controlled fixes with dry-run and rollback, or creating and updating device knowledge cards from datasheets."
 agent_created: true
 license: MIT
 ---
 
-# SchemJenny — 原理图体检与器件契约审查
+# SchemJenny — 原理图体检与受控修正
 
 ## 用途
 
-对已有的立创EDA专业版（LCEDA Pro）工程做**只读**体检，不修改工程文件。检查分三层：
+对已有的立创EDA专业版（LCEDA Pro）工程做体检，并支持**受控修正**。体检只读；修正默认 dry-run，只有显式 `--apply --yes` 才写入。
 
 | 层 | 回答的问题 | 依据 | 结论性质 |
 |---|---|---|---|
@@ -17,8 +17,9 @@ license: MIT
 | L1 电气常识 | 符合通用设计惯例吗 | 去耦、上拉、复位、LED、电源规则 | 启发式 warning |
 | L2 器件契约 | 符合**这颗芯片**的要求吗 | 器件知识卡（来自手册） | 按卡片可信度分级 |
 | AI 语义审查 | 有没有脚本表达不了的异常 | 审查包 + 锚点校验 | 候选问题，需人工确认 |
+| 受控修正 | 能不能安全地改 | 追加式 ATTR 覆盖 + 写后复验 | 目标问题消失且不新增 |
 
-核心主张：**先证明“哪里有问题”，再证明“其余没被动过”。** 当前版本只做体检，不做原理图写入。
+核心主张：**先证明“哪里有问题”，再只改该改的，并证明“其余没被动过”。**
 
 ## 适用场景
 
@@ -35,7 +36,7 @@ license: MIT
 
 - Altium、KiCad 等其他 EDA 格式。
 - PCB 布局布线、信号完整性、热设计、EMC 仿真。
-- 自动修改原理图或生成新原理图（当前版本没有 revise 写入能力）。
+- 从零生成新原理图；当前只支持有限的两类受控修复。
 - 没有 `.eprj3` 工程、只有截图或 PDF 原理图的情况。
 
 ## 安装
@@ -81,9 +82,18 @@ python "<skill-dir>/scripts/schcheck.py" "<工程.eprj3>" \
 
 # 列出缺知识卡的芯片，并生成骨架 cards_draft.json
 python "<skill-dir>/scripts/schcheck.py" "<工程.eprj3>" --list-missing
+
+# 生成修正计划（默认 dry-run，不写文件）
+python "<skill-dir>/scripts/schfix.py" "<工程.eprj3>"
+
+# 执行修正（必须显式确认）
+python "<skill-dir>/scripts/schfix.py" "<工程.eprj3>" --apply --yes
+
+# 只执行某一项
+python "<skill-dir>/scripts/schfix.py" "<工程.eprj3>" --apply --yes --only fix-01
 ```
 
-退出码：`0` 无 error；`1` 存在 error（`--strict` 时 warning 也算）；`2` 参数或读取错误。
+`schcheck` 退出码：`0` 无 error；`1` 存在 error（`--strict` 时 warning 也算）；`2` 参数或读取错误。
 
 ## 工作流 A：常规体检
 
@@ -178,6 +188,36 @@ python "<skill-dir>/scripts/schcheck.py" "<工程.eprj3>" --list-missing
 
 卡片完整规范、严重度映射和填卡原则见 `references/device-cards.md`。
 
+## 工作流 D：受控修正
+
+修正不是让 AI 重画，而是受约束的图元级覆盖。默认只生成计划，不写文件。
+
+1. 先体检，确认问题与知识卡依据。
+2. 生成修正计划：
+
+```bash
+python "<skill-dir>/scripts/schfix.py" "<工程.eprj3>" --json fix-plan.json
+```
+
+3. 审阅计划中的 `operations` 与 `skipped`：
+   - `risk=low`：只改网络归属，不新增/删除器件。
+   - `risk=medium`：修改已有器件值，可能影响 BOM。
+   - `skipped`：没有设计意图或当前修正器不处理的问题，**不要强行自动改**。
+4. 建议先在工程副本上执行：
+
+```bash
+python "<skill-dir>/scripts/schfix.py" "<副本.eprj3>" --apply --yes
+```
+
+5. 写入前自动备份；写入后重跑 L0/L1/L2。目标问题必须消失，且不能新增 error/warning，否则自动回滚。
+6. 当前支持两类修复：
+   - `SET_FLAG_NET`：控制脚被错误上拉到电源时，把局部电源旗标改到 GND（例如 SHDN 上拉改下拉）。
+   - `SET_VALUE`：已有电容接法正确但容值低于知识卡下限时，把值提高到下限。
+
+明确不自动处理：悬空排针/测试点、网络冲突、电源短路、引脚落在导线中段、需要新增器件或走线的修复。它们会进入 `skipped` 并说明原因。
+
+详细操作类型、写入语义和回滚条件见 `references/fix-workflow.md`。
+
 ## 结果解读
 
 ### 严重度
@@ -202,9 +242,12 @@ python "<skill-dir>/scripts/schcheck.py" "<工程.eprj3>" --list-missing
 
 ## 重要约束
 
-- **只读**：不要修改用户工程。所有命令只解析文件并输出报告。
+- **体检只读**：`schcheck.py` 不修改工程。
+- **修正必须显式确认**：`schfix.py` 默认 dry-run；`--apply` 必须同时给 `--yes`。
+- **不猜设计意图**：悬空脚、网络冲突、缺器件不自动改；没有目标网络就不连线。
+- **写后必须复验**：目标问题未消失或新增 error/warning，自动用备份回滚。
 - **不喂原始文件给 AI**：审查包才是有界、词汇受控的输入。
-- **不把 AI 结论当判决**：AI 结论必须经过锚点校验，并标注人工确认。
+- **不把 AI 结论当判决**：AI 结论必须经过锚点校验，并标注人工确认；AI 候选不是修正输入。
 - **不凭猜测写卡**：知识卡结论必须来自手册/实测/用户确认；不确定就留 `TBD` 或低置信。
 - **不承诺全覆盖**：没有知识卡的芯片只做 L0/L1；规则集之外的问题可能漏检。
 - **不做 PCB**：本 Skill 只处理原理图工程文件。
@@ -216,7 +259,8 @@ SKILL.md                    本文件
 README.md                   GitHub 安装与简介
 LICENSE                     MIT
 scripts/
-  schcheck.py               体检 CLI
+  schcheck.py               体检 CLI（只读）
+  schfix.py                 修正 CLI（默认 dry-run）
   schir/
     logdoc.py               .eprj3 行式日志解析与状态还原
     project.py              工程索引 / 图页发现
@@ -226,11 +270,13 @@ scripts/
     packet.py               审查包
     anchor.py               AI 结论锚点校验
     cards.py                知识卡加载 / 校验 / 骨架
+    fix.py                  修正计划 / 追加写入 / 复验回滚
     checks/                 L0 / L1 / L2 规则与报告
     cards/                  内置知识卡
 references/
   device-cards.md           知识卡规范与工作流
   ai-review.md              审查包与 findings 格式
+  fix-workflow.md           受控修正、写入语义与回滚
 ```
 
 ## 内置知识卡
@@ -242,4 +288,5 @@ references/
 - 安装与项目简介：`README.md`
 - 知识卡规范：`references/device-cards.md`
 - AI 审查格式：`references/ai-review.md`
+- 受控修正：`references/fix-workflow.md`
 - 许可证：MIT

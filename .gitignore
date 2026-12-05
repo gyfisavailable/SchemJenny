@@ -24,6 +24,10 @@ cards_draft.json
 .DS_Store
 Thumbs.db
 
+# 修正器备份与临时文件
+*.schemjenny-*.bak
+*.schemjenny.tmp
+
 # 本地打包产物
 dist/
 
