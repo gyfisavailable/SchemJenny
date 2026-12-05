@@ -3,7 +3,7 @@
 > 面向立创EDA专业版（LCEDA Pro）的原理图**只读体检** Skill。
 > 看得懂、查得出、证得清：先找问题，再证明其余没被动过。
 
-SchemJenny 是一个可直接安装的 WorkBuddy Skill。它解析 `.eprj3` 工程，从文件重建网表，按三层规则检查原理图，并支持“AI 审查包 + 锚点校验”的语义审查闭环。
+SchemJenny 是一个可直接安装的 Agent Skill。它解析 `.eprj3` 工程，从文件重建网表，按三层规则检查原理图，并支持“AI 审查包 + 锚点校验”的语义审查闭环。
 
 当前版本只做体检，不修改工程，也不做 PCB。
 
@@ -26,19 +26,15 @@ SchemJenny 是一个可直接安装的 WorkBuddy Skill。它解析 `.eprj3` 工�
 
 ## 安装
 
-把仓库放到 WorkBuddy 的用户技能目录，确保 `SKILL.md` 位于目录根部：
+本 Skill 遵循 Agent Skills 规范：只要目录根部有 `SKILL.md`，支持该规范的 Agent 都可以加载。把仓库放入所用 Agent 的 skills 目录：
 
 ```bash
-git clone https://github.com/gyfisavailable/SchemJenny.git ~/.workbuddy/skills/schemjenny
+git clone https://github.com/gyfisavailable/SchemJenny.git "<agent-skills-dir>/schemjenny"
 ```
 
-Windows 默认位置：
+确保 `SKILL.md` 位于 `schemjenny/` 根部。不同 Agent 的 skills 目录位置不同，以所用 Agent 的文档为准。
 
-```text
-C:\Users\<用户名>\.workbuddy\skills\schemjenny\
-```
-
-依赖：**Python 3.10+，只用标准库**，无需安装第三方包。安装后重新加载/重启 WorkBuddy。
+依赖：**Python 3.10+，只用标准库**，无需安装第三方包。放入后按所用 Agent 的方式重新加载技能。不依赖特定 Agent 的 API，任何能执行 Python 的 Agent 都可以使用。
 
 ## 快速开始
 
@@ -56,10 +52,10 @@ python scripts/schcheck.py <工程.eprj3> --l0-only
 python scripts/schcheck.py <工程.eprj3> --bom-mode smt
 ```
 
-在 WorkBuddy 中使用时，建议给脚本绝对路径，例如：
+在 Agent 中调用时，建议给脚本绝对路径，例如：
 
 ```bash
-python "C:/Users/<用户名>/.workbuddy/skills/schemjenny/scripts/schcheck.py" "D:/board/board.eprj3"
+python "<agent-skills-dir>/schemjenny/scripts/schcheck.py" "D:/board/board.eprj3"
 ```
 
 ## AI 语义审查

@@ -40,19 +40,17 @@ license: MIT
 
 ## 安装
 
-将本仓库放到 WorkBuddy 的用户技能目录，确保 `SKILL.md` 位于该目录根部：
+本 Skill 遵循 Agent Skills 规范：只要目录根部有 `SKILL.md`，支持该规范的 Agent 都可以加载。将仓库放入所用 Agent 的 skills 目录，目录名建议与 `name` 一致：
 
 ```bash
-git clone https://github.com/gyfisavailable/SchemJenny.git ~/.workbuddy/skills/schemjenny
+git clone https://github.com/gyfisavailable/SchemJenny.git "<agent-skills-dir>/schemjenny"
 ```
 
-Windows 默认位置：
+不同 Agent 的 skills 目录位置不同，以所用 Agent 的文档为准。Windows 同理，放到该 Agent 配置的 skills 目录下即可。
 
-```text
-C:\Users\<用户名>\.workbuddy\skills\schemjenny\
-```
+依赖：**Python 3.10+，只用标准库**，不需要 `pip install`。放入后按所用 Agent 的方式重新加载技能。
 
-依赖：**Python 3.10+，只用标准库**，不需要 `pip install`。安装后重新加载/重启 WorkBuddy，使技能被发现。
+本 Skill 不调用任何 Agent 专有 API，只通过 Python 脚本读写本地文件；任何能执行 Python 的 Agent 都可以使用。
 
 下文用 `<skill-dir>` 表示包含本 `SKILL.md` 的目录。所有命令都从任意工作目录执行，只要给脚本绝对路径。
 
