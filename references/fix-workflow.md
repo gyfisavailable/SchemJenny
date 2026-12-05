@@ -109,6 +109,7 @@ python "<skill-dir>/scripts/schfix.py" "<工程.eprj3>" --apply --yes --only fix
       "target": "5e886e1f1cf9fa4b (3V3→GND)",
       "description": "将 R6 的电源端从 3V3 改接 GND，使 U1.10（SHDN）为低电平",
       "page": "Schematic1/P1",
+      "region": "MODE:1/3VDD ---> 偏移二进制 / 2/3VDD ---> 二进制补码",
       "risk": "low",
       "anchors": {"refs": ["U1", "R6"], "nets": ["3V3", "GND"]},
       "edits": [

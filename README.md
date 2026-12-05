@@ -15,6 +15,7 @@ SchemJenny 是一个可直接安装的 Agent Skill。它解析 `.eprj3` 工程�
 | L1 电气常识 | 符合通用设计惯例吗 | 去耦、上拉、复位、LED、电源规则 | 启发式 warning |
 | L2 器件契约 | 符合这颗芯片的要求吗 | 器件知识卡（来自手册） | 按卡片可信度分级 |
 | AI 语义审查 | 有没有脚本表达不了的异常 | 审查包 + 锚点校验 | 候选问题，需人工确认 |
+| 功能分区 | 这组器件属于哪个功能块 | RECT 方框 + 框内 TEXT | 器件归组，不参与电气 |
 | 受控修正 | 能不能安全地改 | 追加式覆盖 + 写后复验 | 目标问题消失且不新增 |
 
 典型能力：
@@ -23,6 +24,7 @@ SchemJenny 是一个可直接安装的 Agent Skill。它解析 `.eprj3` 工程�
 - 发现网络冲突、电源短路、重复位号、NC 脚被误接。
 - 检查去耦电容、I2C 上拉、RESET/BOOT、LED 限流、电源是否有源。
 - 按芯片手册检查 `SHDN`、`EN`、`NRST`、`BOOT0`、`VOUT` 电容、分压档位等器件契约。
+- 读取原理图里的 RECT 功能分区框，用框内 TEXT 作标签，按区域归组器件。
 - 让 AI 只读结构化审查包，结论必须锚定真实位号/网名，编造内容会被拦截。
 - 对高置信问题生成修正计划；写入后复验，新增 error/warning 自动回滚。
 
@@ -50,6 +52,9 @@ python scripts/schcheck.py <工程.eprj3> --json report.json --md report.md
 # 只跑 L0 结构层
 python scripts/schcheck.py <工程.eprj3> --l0-only
 
+# 只列出功能分区（RECT 方框）及分区内器件
+python scripts/schcheck.py <工程.eprj3> --regions
+
 # 交 SMT 前：把标注值与料号不符升为警告
 python scripts/schcheck.py <工程.eprj3> --bom-mode smt
 
@@ -68,6 +73,24 @@ python scripts/schfix.py <工程.eprj3> --apply --yes --only fix-01
 ```bash
 python "<agent-skills-dir>/schemjenny/scripts/schcheck.py" "D:/board/board.eprj3"
 ```
+
+## 功能分区
+
+原理图里的黑线方框不是电路，只是视觉分区。SchemJenny 读取 `RECT` 记录，并把框内 `TEXT` 当作区域标签：
+
+```bash
+python scripts/schcheck.py <工程.eprj3> --regions
+```
+
+输出会把器件按区域归组，例如：
+
+```text
+[2] Linear regulators
+    范围：(520,225) - (865,815)
+    器件 11：C11、C8、R10、R3、U4、CN1、U3、L2、C23、C24、POWER
+```
+
+这些框**不参与连通性求解**，只用于理解功能块和按区域定位。报告、JSON 和 AI 审查包都会带分区信息。
 
 ## AI 语义审查
 

@@ -82,8 +82,18 @@ def build_packet(
             "value": _fmt_value(s) if s else part.value,
             "page": part.page,
             "pinCount": len(part.pins),
+            "region": part.region_label or part.region_id or "",
         }
         parts_out.append(item)
+
+    regions_out: list[dict[str, Any]] = []
+    for region in ir.regions:
+        refs = [p.ref for p in ir.parts if p.is_real and p.region_id == region.id]
+        regions_out.append({
+            **region.to_dict(),
+            "partCount": len(refs),
+            "parts": refs,
+        })
 
     nets_out: list[dict[str, Any]] = [
         {"name": name, "kind": _net_kind(name), "pinCount": len(pins)}
@@ -102,7 +112,9 @@ def build_packet(
             "unnamedNets": len(netlist.unnamed),
             "floatingPins": len(netlist.floating),
             "wires": ir.stats.get("wires", 0),
+            "regions": len(ir.regions),
         },
+        "regions": regions_out,
         "parts": parts_out,
         "nets": nets_out,
         "script_findings": script_findings or [],
@@ -198,6 +210,7 @@ def build_packet(
         "不得引用未列出的对象，不得臆测未提供的信息。"
         "每条结论必须给出 anchors（至少一个 ref 或 net），否则会被丢弃。"
         "不要重复 script_findings 里已列出的问题。"
+        "parts[].region 与 regions[] 给出功能分区，可用来判断同一功能块内的设计意图。"
     )
     return packet
 

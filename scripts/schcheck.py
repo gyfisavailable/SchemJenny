@@ -44,6 +44,8 @@ def main() -> int:
                     help="知识卡目录（默认 scripts/schir/cards）")
     ap.add_argument("--list-missing", action="store_true",
                     help="只列出没有知识卡的芯片，并给出骨架（供 Agent 读手册填写）")
+    ap.add_argument("--regions", action="store_true",
+                    help="只列出功能分区（RECT 方框）及其中的器件")
     args = ap.parse_args()
 
     if not os.path.isfile(args.project):
@@ -72,6 +74,20 @@ def main() -> int:
             ]
         issues = issues + l2_issues
     s = summarize(issues)
+
+    # ---- 只列功能分区 ----
+    if args.regions:
+        print(f"工程：{project.name}")
+        print(f"功能分区：{len(ir.regions)} 个")
+        for idx, region in enumerate(ir.regions, start=1):
+            parts = [p.ref for p in ir.real_parts if p.region_id == region.id]
+            label = region.label or "（未命名区域）"
+            print(f"\n  [{idx}] {label}")
+            print(f"      范围：({region.x1:g},{region.y1:g}) - ({region.x2:g},{region.y2:g})")
+            print(f"      器件 {len(parts)}：{'、'.join(parts) or '—'}")
+        if not ir.regions:
+            print("未发现 RECT 功能分区。")
+        return 0
 
     # ---- 只列缺卡清单 ----
     if args.list_missing:
@@ -124,6 +140,9 @@ def main() -> int:
     print(f"器件：{ir.stats['parts_real']} 真器件 / {ir.stats['parts_flag']} 旗标 / "
           f"{ir.stats['parts_sheet']} 图框")
     print(f"图元：{ir.stats['wires']} 导线 / {ir.stats['segments']} 线段 / {ir.stats['pins']} 引脚")
+    if ir.regions:
+        labels = "、".join(r.label or "未命名" for r in ir.regions)
+        print(f"分区：{len(ir.regions)} 个（{labels}）")
     print(f"网络：{netlist.net_count} 有名 + {len(netlist.unnamed)} 无名")
     print(f"结论：错误 {s['error']} · 警告 {s['warning']} · 提示 {s['info']}")
     if ai_summary:

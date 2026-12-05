@@ -31,6 +31,8 @@ def _print_plan(plan) -> None:
     print(f"可自动修正：{len(plan.operations)} 项")
     for op in plan.operations:
         print(f"\n  [{op.op_id}] {op.kind}  risk={op.risk}")
+        if op.region:
+            print(f"    分区：{op.region}")
         print(f"    {op.description}")
         print(f"    目标：{op.target}")
         for e in op.edits:

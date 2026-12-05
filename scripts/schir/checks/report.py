@@ -32,6 +32,14 @@ def to_dict(issues: list[Issue], project, ir: SchematicIR, netlist: Netlist) -> 
             "pages": [p.key for p in project.pages],
         },
         "stats": ir.stats,
+        "regions": [
+            {
+                **region.to_dict(),
+                "partCount": len([p for p in ir.real_parts if p.region_id == region.id]),
+                "parts": [p.ref for p in ir.real_parts if p.region_id == region.id],
+            }
+            for region in ir.regions
+        ],
         "netlist": {
             "named_nets": netlist.net_count,
             "unnamed_groups": len(netlist.unnamed),
@@ -70,6 +78,8 @@ def to_markdown(
     lines.append(
         f"- 网络：有名 {netlist.net_count} 条，无名 {len(netlist.unnamed)} 组"
     )
+    if ir.regions:
+        lines.append(f"- 功能分区：{len(ir.regions)} 个")
     lines.append("")
     head = f"## 结论：脚本 错误 {s['error']} · 警告 {s['warning']} · 提示 {s['info']}"
     if ai_accepted:
@@ -80,6 +90,18 @@ def to_markdown(
         lines.append(
             f"> AI 另有 {len(ai_rejected)} 条结论未通过锚点校验，已丢弃（明细见附录）。"
         )
+        lines.append("")
+
+    if ir.regions:
+        lines.append("## 功能分区")
+        lines.append("")
+        lines.append("| 区域 | 范围 | 器件 |")
+        lines.append("|---|---|---|")
+        for idx, region in enumerate(ir.regions, start=1):
+            label = region.label or f"未命名区域 {idx}"
+            parts = [p.ref for p in ir.real_parts if p.region_id == region.id]
+            bbox = f"({region.x1:g},{region.y1:g})–({region.x2:g},{region.y2:g})"
+            lines.append(f"| {label} | {bbox} | {'、'.join(parts) or '—'} |")
         lines.append("")
 
     if not issues and not ai_accepted:
@@ -104,11 +126,17 @@ def to_markdown(
         lines.append("")
         for i in group:
             where = f"`{i.page}`" if i.page else ""
+            region = ""
+            ref = (i.subject or {}).get("ref")
+            if ref:
+                part = ir.part_by_ref(str(ref))
+                if part and part.region_label:
+                    region = f" · {part.region_label}"
             loc = ""
             if i.location.get("xy"):
                 xy = i.location["xy"]
                 loc = f" @ ({xy[0]}, {xy[1]})"
-            lines.append(f"### `{i.rule}` {where}{loc}")
+            lines.append(f"### `{i.rule}` {where}{region}{loc}")
             lines.append("")
             lines.append(f"- **问题**：{i.message}")
             if i.fix:

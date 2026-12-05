@@ -29,8 +29,14 @@ python "<skill-dir>/scripts/schcheck.py" "<工程.eprj3>" --packet packet.json
     "floatingPins": 4,
     "wires": 60
   },
+  "regions": [
+    {"id": "c5fccd2f862c79f1", "label": "Linear regulators",
+     "bbox": [520, 225, 865, 815], "partCount": 11,
+     "parts": ["C11", "C8", "R10", "R3", "U4", "CN1", "U3", "L2", "C23", "C24", "POWER"]}
+  ],
   "parts": [
     {"ref": "U1", "kind": "ic", "value": "SGM5100", "page": "P1", "pinCount": 32,
+     "region": "MODE:1/3VDD ---> 偏移二进制 / 2/3VDD ---> 二进制补码",
      "roles": {"POWER": ["4", "6"], "CONTROL": ["10"]},
      "props": {"LCSC Part Name": "..."}}
   ],
@@ -52,6 +58,7 @@ python "<skill-dir>/scripts/schcheck.py" "<工程.eprj3>" --packet packet.json
 说明：
 
 - `anchor_vocabulary` 是**完整白名单**，即使 `parts` / `nets` 因预算被裁剪，白名单仍然完整。
+- `regions` 是图上的 RECT 功能分区，`label` 来自框内 TEXT；`parts[].region` 是器件所属区域。它们只用于理解功能块，不是电气对象。
 - `script_findings` 是脚本已经发现的问题。AI 不要重复它们。
 - 预算超限时脚本会逐级降级（属性 → 网络成员 → 引脚角色 → 页/引脚数 → 网络条数 → 器件条数），不会输出半截 JSON。
 

@@ -63,6 +63,7 @@ class FixOperation:
     anchors: dict[str, list[str]] = field(default_factory=dict)
     risk: str = "low"               # low | medium
     reason: str = ""
+    region: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -72,6 +73,7 @@ class FixOperation:
             "target": self.target,
             "description": self.description,
             "page": self.page,
+            "region": self.region,
             "risk": self.risk,
             "reason": self.reason,
             "anchors": self.anchors,
@@ -395,6 +397,7 @@ def _plan_control_level(
         anchors={"refs": [part.ref, resistor.ref], "nets": [old_net, ground]},
         risk="low" if issue.severity == "error" else "medium",
         reason=issue.message,
+        region=part.region_label,
     )
 
 
@@ -505,6 +508,7 @@ def _plan_decoupling(
         anchors={"refs": [ref, cap.ref], "nets": [net, ground]},
         risk="medium",
         reason=issue.message,
+        region=cap.region_label,
     )
 
 

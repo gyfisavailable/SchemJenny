@@ -3,10 +3,11 @@
 为什么需要 IR：EDA 的图元模型 ≠ 电气模型。改版必须在**电气层**思考
 （这条网连了谁），却必须在**图元层**落地（这根导线画在哪）。IR 是两者之间的桥。
 
-四张表：
-  parts      器件（含位号、值、位置、旋转、绝对引脚坐标）
+数据表：
+  parts      器件（含位号、值、位置、旋转、绝对引脚坐标、所属功能分区）
   nets       网络（网名 -> 引脚集合，求解器产出）
   primitives 图元（WIRE / LINE / ATTR ...，0-diff 比对的原子单位）
+  regions    功能分区（RECT 黑线框 + 框内 TEXT 标签，不参与电气）
   constraints 约束（本期预留：差分对 / 等长 / 锁定标记）
 
 三条实测得出的硬规则：
@@ -69,6 +70,8 @@ class Part:
     page: str = ""
     primitive_id: str = ""      # 文件里 COMPONENT 记录的 id，用于问题定位
     properties: dict[str, Any] = field(default_factory=dict)   # 全量属性（Footprint/LCSC/...）
+    region_id: str = ""         # 所在功能分区（RECT）id；没有分区时为空
+    region_label: str = ""      # 分区标签（优先取框内 TEXT）
 
     @property
     def is_flag(self) -> bool:
@@ -114,11 +117,66 @@ class Wire:
         return any(d > 2 for d in degree.values())
 
 
+@dataclass(slots=True)
+class Region:
+    """功能分区框。
+
+    原理图里的黑线方框通常不是电路图元，只是视觉分区。它们以 ``RECT``
+    记录存在，**不能**当成导线参与连通性求解。这里单独建表，用于：
+
+    * 按功能块组织器件（报告、审查包）
+    * 让 AI 知道"这一组器件属于同一个功能区域"
+    * 后续按区域定位修改，而不是在整页里盲找
+
+    标签优先取框内的 ``TEXT`` 记录；没有文字时保留空标签，不猜名字。
+    """
+
+    id: str
+    page: str
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    label: str = ""
+    source: str = "RECT"
+    primitive_id: str = ""
+    texts: list[str] = field(default_factory=list)
+
+    @property
+    def width(self) -> float:
+        return max(0.0, self.x2 - self.x1)
+
+    @property
+    def height(self) -> float:
+        return max(0.0, self.y2 - self.y1)
+
+    @property
+    def area(self) -> float:
+        return self.width * self.height
+
+    def contains(self, x: float, y: float, tol: float = 0.5) -> bool:
+        return (
+            self.x1 - tol <= x <= self.x2 + tol
+            and self.y1 - tol <= y <= self.y2 + tol
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "page": self.page,
+            "label": self.label,
+            "bbox": [self.x1, self.y1, self.x2, self.y2],
+            "source": self.source,
+            "texts": self.texts,
+        }
+
+
 @dataclass
 class SchematicIR:
     project: Project
     parts: list[Part] = field(default_factory=list)
     wires: list[Wire] = field(default_factory=list)
+    regions: list[Region] = field(default_factory=list)
     nets: dict[str, list[Pin]] = field(default_factory=dict)
     stats: dict[str, Any] = field(default_factory=dict)
 
@@ -326,6 +384,7 @@ def build_ir(project: Project, pages: Iterable[PageRef] | None = None) -> Schema
         "wires_branching": len([w for w in ir.wires if w.is_branching]),
         "segments": sum(len(w.segments) for w in ir.wires),
         "pins": sum(len(p.pins) for p in ir.parts),
+        "regions": len(ir.regions),
     }
     return ir
 
@@ -438,6 +497,87 @@ def _consume_page(
                 page=page.key,
             )
         )
+
+    # ---- 功能分区（RECT）与框内标签（TEXT）--------------------------------
+    regions = _regions_from_state(state, page.key)
+    if regions:
+        ir.regions.extend(regions)
+        _assign_part_regions(ir, page.key, regions)
+
+
+def _regions_from_state(
+    state: dict[tuple[str | None, str | None], Any], page: str
+) -> list[Region]:
+    """读取页面里的 RECT 功能分区，并用框内 TEXT 作为标签。
+
+    注意：RECT 只是视觉框，**不参与**连通性求解；不要把它当导线。
+    """
+    regions: list[Region] = []
+    for (typ, ident), val in state.items():
+        if typ != "RECT" or not isinstance(val, dict):
+            continue
+        try:
+            x1 = float(val.get("dotX1") or 0)
+            x2 = float(val.get("dotX2") or 0)
+            y1 = float(val.get("dotY1") or 0)
+            y2 = float(val.get("dotY2") or 0)
+        except (TypeError, ValueError):
+            continue
+        xa, xb = sorted((_round(x1), _round(x2)))
+        ya, yb = sorted((_round(y1), _round(y2)))
+        if xa == xb or ya == yb:
+            continue
+        regions.append(
+            Region(
+                id=ident or f"region-{len(regions) + 1}",
+                page=page,
+                x1=xa,
+                y1=ya,
+                x2=xb,
+                y2=yb,
+                primitive_id=ident or "",
+            )
+        )
+
+    if not regions:
+        return regions
+
+    texts: list[tuple[float, float, str]] = []
+    for (typ, _ident), val in state.items():
+        if typ != "TEXT" or not isinstance(val, dict):
+            continue
+        text = str(val.get("value") or "").strip()
+        if not text:
+            continue
+        try:
+            texts.append((float(val.get("x") or 0), float(val.get("y") or 0), text))
+        except (TypeError, ValueError):
+            continue
+
+    for region in regions:
+        inside = [
+            (x, y, text)
+            for x, y, text in texts
+            if region.contains(x, y)
+        ]
+        # 从上到下、从左到右，保留去重后的文字
+        inside.sort(key=lambda item: (-item[1], item[0]))
+        region.texts = list(dict.fromkeys(text for _x, _y, text in inside))
+        region.label = " / ".join(region.texts)
+    return regions
+
+
+def _assign_part_regions(ir: SchematicIR, page: str, regions: list[Region]) -> None:
+    """按器件锚点把器件归入功能分区；重叠时取面积最小的框。"""
+    for part in ir.parts:
+        if part.page != page:
+            continue
+        hits = [r for r in regions if r.contains(part.x, part.y)]
+        if not hits:
+            continue
+        region = min(hits, key=lambda r: (r.area, r.id))
+        part.region_id = region.id
+        part.region_label = region.label
 
 
 def _segments_from_lines(lines: list[dict]) -> list[tuple[tuple[float, float], tuple[float, float]]]:
