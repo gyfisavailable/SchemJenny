@@ -18,18 +18,78 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from schir import Project, build_ir, solve
+from schir import Project, build_ir, region_size_for_pins, solve
 from schir.anchor import AnchorIndex, verify_findings
-from schir.cards import build_skeleton, load_cards
+from schir.cards import build_skeleton, load_cards, validate_card
 from schir.checks import run_l0, run_l1, summarize, to_dict, to_markdown
 from schir.checks.l2 import run_l2
 from schir.checks.report import write_json, write_text
 from schir.packet import build_packet
 
 
+def _check_cards_only(cards_dir: str) -> int:
+    """只校验知识卡目录，不读工程。
+
+    给「另一个 agent 建卡」这个场景用：它填完卡后能立刻自检，
+    不必先去跑一遍体检才发现条款写错。
+
+    检查三件事：
+
+    1. **结构合法性**（`validate_card`）：字段类型、kind 是否认识、必填参数在不在。
+    2. **残留 TBD**：`min`/`expect`/`direction` 还是 ``TBD`` 说明结论没填。
+       `validate_card` 把 TBD 当合法占位符，但**标了 reviewed 却留着 TBD** 是矛盾状态。
+    3. **来源与置信度**：`confidence: high` 必须有 sources —— 规范里的第一条原则。
+    """
+    cards = load_cards(cards_dir)
+    if not cards:
+        print(f"知识卡目录为空或不存在：{os.path.abspath(cards_dir)}", file=sys.stderr)
+        return 2
+
+    problems = 0
+    for card in cards:
+        name = card.part or "(无 part)"
+        issues = list(validate_card(card))
+
+        # 残留 TBD
+        todos: list[str] = []
+        for idx, req in enumerate(card.requirements):
+            for key in ("min", "expect", "direction"):
+                if str((req or {}).get(key) or "").strip().upper() == "TBD":
+                    todos.append(f"requirements[{idx}].{key} 仍是 TBD")
+        for pin, info in (card.pins or {}).items():
+            if str((info or {}).get("function") or "").strip().upper() == "TBD" \
+                    or str((info or {}).get("active") or "").strip().upper() == "TBD":
+                todos.append(f"pins[{pin}] 仍有 TBD")
+
+        if card.reviewed and todos:
+            issues.append(
+                "已标 reviewed=true 但仍有 TBD：" + "；".join(todos[:3])
+                + ("…" if len(todos) > 3 else "")
+            )
+        if card.confidence == "high" and not card.sources:
+            issues.append("confidence=high 但没有 sources（规范第 1 条：没有来源不写 high）")
+
+        if issues:
+            problems += len(issues)
+            print(f"✗ {name}  ({os.path.basename(card.path or '')})")
+            for msg in issues:
+                print(f"    · {msg}")
+        else:
+            extra = f"，另有 {len(todos)} 处 TBD（未标 reviewed，可接受）" if todos else ""
+            print(f"✓ {name}  {card.confidence}"
+                  f"{'，已复核' if card.reviewed else '，草稿'}{extra}")
+
+    print()
+    if problems:
+        print(f"共 {len(cards)} 张卡，发现 {problems} 个问题。")
+        return 1
+    print(f"共 {len(cards)} 张卡，全部通过。")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="SchemJenny 原理图体检（只读）")
-    ap.add_argument("project", help="工程索引 .eprj3")
+    ap.add_argument("project", nargs="?", help="工程索引 .eprj3（--check-cards 时可省略）")
     ap.add_argument("--json", help="输出 JSON 报告路径")
     ap.add_argument("--md", help="输出 Markdown 报告路径")
     ap.add_argument("--packet", help="导出 AI 审查包（JSON）后退出")
@@ -46,7 +106,12 @@ def main() -> int:
                     help="只列出没有知识卡的芯片，并给出骨架（供 Agent 读手册填写）")
     ap.add_argument("--regions", action="store_true",
                     help="只列出功能分区（RECT 方框）及其中的器件")
+    ap.add_argument("--check-cards", action="store_true",
+                    help="只校验知识卡本身（结构/条款/残留 TBD），不读工程")
     args = ap.parse_args()
+
+    if args.check_cards:
+        return _check_cards_only(args.cards)
 
     if not os.path.isfile(args.project):
         print(f"工程不存在：{args.project}", file=sys.stderr)
@@ -81,10 +146,16 @@ def main() -> int:
         print(f"功能分区：{len(ir.regions)} 个")
         for idx, region in enumerate(ir.regions, start=1):
             parts = [p.ref for p in ir.real_parts if p.region_id == region.id]
+            pins = sum(len(p.pins) for p in ir.real_parts if p.region_id == region.id)
             label = region.label or "（未命名区域）"
             print(f"\n  [{idx}] {label}")
             print(f"      范围：({region.x1:g},{region.y1:g}) - ({region.x2:g},{region.y2:g})")
-            print(f"      器件 {len(parts)}：{'、'.join(parts) or '—'}")
+            if pins:
+                tier, tw, th = region_size_for_pins(pins)
+                print(f"      器件 {len(parts)}，引脚 {pins}，建议 {tier}（{tw:g}×{th:g}）")
+            else:
+                print(f"      器件 {len(parts)}，引脚 0（空分区，不推断档位）")
+            print(f"      器件：{'、'.join(parts) or '—'}")
         if not ir.regions:
             print("未发现 RECT 功能分区。")
         return 0

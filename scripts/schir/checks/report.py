@@ -7,7 +7,7 @@ from collections import Counter
 from typing import Any, Iterable
 
 from ..conn import Netlist
-from ..ir import SchematicIR
+from ..ir import SchematicIR, region_size_for_pins
 from .l0 import SEVERITY_ORDER, Issue
 
 SEVERITY_LABEL = {"error": "错误", "warning": "警告", "info": "提示"}
@@ -23,6 +23,23 @@ def summarize(issues: Iterable[Issue]) -> dict[str, int]:
     }
 
 
+def _region_entry(ir: SchematicIR, region) -> dict[str, Any]:
+    parts = [p for p in ir.real_parts if p.region_id == region.id]
+    pins = sum(len(p.pins) for p in parts)
+    if pins:
+        tier, width, height = region_size_for_pins(pins)
+        suggested = {"suggestedTier": tier, "suggestedSize": [width, height]}
+    else:
+        suggested = {"suggestedTier": "", "suggestedSize": []}
+    return {
+        **region.to_dict(),
+        "partCount": len(parts),
+        "parts": [p.ref for p in parts],
+        "pinCount": pins,
+        **suggested,
+    }
+
+
 def to_dict(issues: list[Issue], project, ir: SchematicIR, netlist: Netlist) -> dict[str, Any]:
     return {
         "tool": "SchemJenny",
@@ -32,14 +49,7 @@ def to_dict(issues: list[Issue], project, ir: SchematicIR, netlist: Netlist) -> 
             "pages": [p.key for p in project.pages],
         },
         "stats": ir.stats,
-        "regions": [
-            {
-                **region.to_dict(),
-                "partCount": len([p for p in ir.real_parts if p.region_id == region.id]),
-                "parts": [p.ref for p in ir.real_parts if p.region_id == region.id],
-            }
-            for region in ir.regions
-        ],
+        "regions": [_region_entry(ir, region) for region in ir.regions],
         "netlist": {
             "named_nets": netlist.net_count,
             "unnamed_groups": len(netlist.unnamed),
@@ -95,13 +105,22 @@ def to_markdown(
     if ir.regions:
         lines.append("## 功能分区")
         lines.append("")
-        lines.append("| 区域 | 范围 | 器件 |")
-        lines.append("|---|---|---|")
+        lines.append("| 区域 | 范围 | 器件 | 引脚 | 建议 |")
+        lines.append("|---|---|---|---|---|")
         for idx, region in enumerate(ir.regions, start=1):
             label = region.label or f"未命名区域 {idx}"
-            parts = [p.ref for p in ir.real_parts if p.region_id == region.id]
+            entry = _region_entry(ir, region)
             bbox = f"({region.x1:g},{region.y1:g})–({region.x2:g},{region.y2:g})"
-            lines.append(f"| {label} | {bbox} | {'、'.join(parts) or '—'} |")
+            if entry["suggestedTier"]:
+                suggest = (
+                    f"{entry['suggestedTier']} "
+                    f"{entry['suggestedSize'][0]:g}×{entry['suggestedSize'][1]:g}"
+                )
+            else:
+                suggest = "—"
+            lines.append(
+                f"| {label} | {bbox} | {entry['partCount']} | {entry['pinCount']} | {suggest} |"
+            )
         lines.append("")
 
     if not issues and not ai_accepted:

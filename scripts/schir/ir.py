@@ -39,10 +39,23 @@ class Pin:
     pin_type: str | None = None
     local_id: str | None = None
     primitive_id: str = ""      # 复合 id：<器件 id>-<引脚局部 id>
+    #: 引脚在**符号定义**里的局部坐标（未旋转、未镜像）。
+    #:
+    #: 为什么不能从 ``x/y`` 反推：``x/y`` 是按坐标经过 ``_round`` 归到 0.5 网格后
+    #: 的页面绝对值，反推出来的局部偏移会带 0.3 的舍入误差。那个误差足以让
+    #: 求解器算出的引脚坐标和布线器吸附后的导线端点差半个网格，
+    #: 引脚就落在导线上"中段"，触发 `L0.PIN_ON_SEGMENT` 把整页回滚。
+    #: 存原始定义值就绕过了这道舍入。
+    local_x: float | None = None
+    local_y: float | None = None
 
     @property
     def xy(self) -> tuple[float, float]:
         return (self.x, self.y)
+
+    @property
+    def has_local(self) -> bool:
+        return self.local_x is not None and self.local_y is not None
 
     @property
     def is_nc_name(self) -> bool:
@@ -115,6 +128,32 @@ class Wire:
             degree[a] = degree.get(a, 0) + 1
             degree[b] = degree.get(b, 0) + 1
         return any(d > 2 for d in degree.values())
+
+
+REGION_TIERS: tuple[tuple[str, int, float, float], ...] = (
+    ("S", 20, 240.0, 180.0),
+    ("M", 50, 360.0, 270.0),
+    ("L", 10**9, 480.0, 360.0),
+)
+
+
+def region_size_for_pins(pin_count: int) -> tuple[str, float, float]:
+    """按分区内引脚总数选择分区框档位。
+
+    S：≤20 脚，240×180
+    M：21–50 脚，360×270
+    L：>50 脚，480×360
+
+    这是新建设计用的默认档位，不强行改动已有分区。
+    """
+    try:
+        pins = max(0, int(pin_count))
+    except (TypeError, ValueError):
+        pins = 0
+    for name, limit, width, height in REGION_TIERS:
+        if pins <= limit:
+            return name, width, height
+    return "L", 480.0, 360.0
 
 
 @dataclass(slots=True)
@@ -456,6 +495,11 @@ def _consume_page(
                         pin_type=pd.pin_type,
                         local_id=pd.local_id,
                         primitive_id=f"{ident}-{pd.local_id}" if ident and pd.local_id else "",
+                        # 保留**符号定义**的局部坐标，供 `local_pin_offsets` 直接用。
+                        # 反推会带上页面坐标归格的舍入误差（实测 0.3），
+                        # 那个误差足以让引脚落在导线中段、触发致命规则。
+                        local_x=pd.x,
+                        local_y=pd.y,
                     )
                 )
 
@@ -555,10 +599,13 @@ def _regions_from_state(
             continue
 
     for region in regions:
+        # 嵌套分区：父框只取不属于更小分区的文字，避免把子分区标签拼进父标签
+        smaller = [r for r in regions if r is not region and r.area < region.area]
         inside = [
             (x, y, text)
             for x, y, text in texts
             if region.contains(x, y)
+            and not any(child.contains(x, y) for child in smaller)
         ]
         # 从上到下、从左到右，保留去重后的文字
         inside.sort(key=lambda item: (-item[1], item[0]))

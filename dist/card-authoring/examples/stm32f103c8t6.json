@@ -1,0 +1,33 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "STM32F103C8T6",
+  "aliases": ["STM32F103C8T6TR"],
+  "manufacturer": "ST",
+  "category": "mcu",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["STM32F103x8/xB 数据手册：NRST 低有效复位；BOOT0 决定启动模式"],
+  "pins": {
+    "NRST":  {"function": "reset", "active": "low"},
+    "BOOT0": {"function": "boot", "active": "high"},
+    "VBAT":  {"function": "power"},
+    "VDDA":  {"function": "power"},
+    "VDD":   {"function": "power"},
+    "VSS":   {"function": "ground"},
+    "VSSA":  {"function": "ground"}
+  },
+  "requirements": [
+    {
+      "kind": "control_level", "pin": "NRST", "expect": "high", "confidence": "high",
+      "why": "NRST 低有效复位，正常工作时必须保持高电平"
+    },
+    {
+      "kind": "pull", "pin": "BOOT0", "direction": "down", "confidence": "high",
+      "why": "BOOT0 下拉才能从主 Flash 启动；悬空或拉高会进入系统存储器启动"
+    },
+    {
+      "kind": "decoupling", "pin": "VDDA", "min": "10nF", "to": "GND", "confidence": "medium",
+      "why": "VDDA 为模拟电源，需要独立去耦"
+    }
+  ]
+}

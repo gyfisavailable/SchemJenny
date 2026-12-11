@@ -1,0 +1,72 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "SGM5100",
+  "aliases": ["SGM5100XTVJ32G/TR", "SGM5101", "SGM5101XTVJ32G/TR"],
+  "manufacturer": "SG Micro",
+  "category": "adc",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": [
+    "SGM5100/SGM5101 Datasheet, SG Micro, JULY 2024",
+    "PIN DESCRIPTION（第 3-4 页）：SHDN / nOE / MODE / SENSE / VCM / REFH / REFL 定义",
+    "典型应用电路（第 8 页）：各电源与基准脚的去耦取值"
+  ],
+  "pins": {
+    "AIN+":  {"function": "analog_in"},
+    "AIN-":  {"function": "analog_in"},
+    "REFH":  {"function": "reference_high", "note": "3、4 两脚需短接"},
+    "REFL":  {"function": "reference_low",  "note": "5、6 两脚需短接"},
+    "VDD":   {"function": "power", "note": "3V 模拟电源，7、32 两脚"},
+    "GND":   {"function": "ground"},
+    "CLK":   {"function": "clock_in", "note": "上升沿启动转换"},
+    "SHDN":  {"function": "shutdown", "active": "high",
+              "note": "0=GND 正常工作；1=VDD 进入 nap/sleep"},
+    "nOE":   {"function": "output_enable", "active": "low"},
+    "OGND":  {"function": "ground"},
+    "OVDD":  {"function": "power", "note": "数字输出电源"},
+    "OF":    {"function": "status", "note": "溢出/下溢指示，高有效"},
+    "MODE":  {"function": "config", "note": "GND=偏移二进制/关占空比校正；1/3VDD=偏移二进制/开；2/3VDD=二进制补码/开；VDD=二进制补码/关"},
+    "SENSE": {"function": "config", "note": "VDD=内部基准±1V；VCM=内部基准±0.5V；0.5~1V=外部基准±VSENSE"},
+    "VCM":   {"function": "output", "note": "1.5V 输出兼输入共模偏置"},
+    "EP":    {"function": "ground", "note": "裸露焊盘必须接地"}
+  },
+  "requirements": [
+    {
+      "kind": "control_level", "pin": "SHDN", "expect": "low", "confidence": "high",
+      "why": "手册：SHDN=1 时进入 nap/sleep 模式且输出高阻，正常工作须把 SHDN 接 GND"
+    },
+    {
+      "kind": "control_level", "pin": "nOE", "expect": "low", "confidence": "high",
+      "why": "nOE 低有效使能；为高时输出为高阻，读不到数据"
+    },
+    {
+      "kind": "level_ratio", "pin": "MODE", "allowed": [0, 0.333, 0.667, 1.0],
+      "tolerance": 0.08, "confidence": "high",
+      "why": "手册只定义 GND / 1/3VDD / 2/3VDD / VDD 四种 MODE 电平；中间值（如 1/2VDD）输出格式与占空比校正均未定义"
+    },
+    {
+      "kind": "decoupling", "pin": "VDD", "min": "100nF", "to": "GND", "confidence": "high",
+      "why": "手册：VDD 与地之间建议 0.1uF 陶瓷电容"
+    },
+    {
+      "kind": "decoupling", "pin": "OVDD", "min": "100nF", "to": "GND", "confidence": "high",
+      "why": "手册：OVDD 需用 0.1uF 陶瓷电容旁路到地"
+    },
+    {
+      "kind": "decoupling", "pin": "VCM", "min": "2.2uF", "to": "GND", "confidence": "high",
+      "why": "手册：建议在 VCM 与地之间接 2.2uF 旁路电容"
+    },
+    {
+      "kind": "decoupling", "pin": "REFH", "min": "100nF", "to": "REFL", "confidence": "high",
+      "why": "手册：REFH 与 REFL 之间需接 0.1uF"
+    },
+    {
+      "kind": "decoupling", "pin": "REFH", "min": "2.2uF", "to": "GND", "confidence": "medium",
+      "why": "手册：REFH 对地建议 2.2uF 并联 1uF 陶瓷电容"
+    },
+    {
+      "kind": "decoupling", "pin": "REFL", "min": "2.2uF", "to": "GND", "confidence": "medium",
+      "why": "手册：REFL 对地建议 2.2uF 并联 1uF 陶瓷电容"
+    }
+  ]
+}

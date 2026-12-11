@@ -114,6 +114,28 @@ python "<skill-dir>/scripts/schcheck.py" "<工程.eprj3>" --list-missing
 
 脚本会打印缺卡芯片、位号、厂商和手册链接，并在工程同目录生成 `cards_draft.json`。
 
+### 1.5 自检卡片（不需要工程）
+
+填完卡后先跑这一步，能立刻发现结构与自洽问题：
+
+```bash
+python "<skill-dir>/scripts/schcheck.py" --check-cards
+python "<skill-dir>/scripts/schcheck.py" --check-cards --cards <目录>
+```
+
+`--check-cards` 检查三类问题：
+
+| 类别 | 具体 |
+|---|---|
+| 结构 | `kind` 未知、`requirements` 缺 `pin`/`min`/`other`/`allowed`、`confidence` 非法 |
+| 自洽 | `reviewed: true` 却仍留着 `TBD`（矛盾状态：声明复核过但结论没填） |
+| 来源 | `confidence: high` 却没有 `sources`（违反规范第 1 条） |
+
+退出码 0 = 全部通过，1 = 有问题。**读手册的 agent 应当把这一步当作交付前的必跑项。**
+
+> 注意：`load_cards` 要求**一个文件一张卡**。把所有卡塞进一个 JSON 数组文件会读不到
+> （会被静默跳过，`--check-cards` 报"目录为空"）。文件名建议用小写料号。
+
 ### 2. 填写骨架
 
 骨架只做两件事：把引脚名归类、把显然该查的项列成待办。**不填结论**。

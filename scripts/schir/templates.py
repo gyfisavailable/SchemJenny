@@ -1,0 +1,3445 @@
+"""二级分区布局模板：AI 说「谁进哪个槽」，脚本算坐标与朝向。
+
+分工
+----
+* AI：给每个二级分区选模板，并把成员器件分配到具名槽位（ref -> slot）。
+* 脚本：槽位 -> 局部坐标；枚举朝向让引脚朝对方向、与伙伴同轴；
+  组间按 ``place`` 提示拼装进分区；布线、电源旗标、网表复验仍由
+  ``router.py`` / ``design.py`` 完成。
+
+为什么不再让脚本自己求解
+------------------------
+``grouplayout.py`` 用代价函数贪婪求解「连接脚同轴」。组里只有两三颗阻容时还行，
+一旦出现 20 脚排针、48 脚芯片，候选空间爆炸，只能靠权重拍脑袋，结果既不可预期也不可复现。
+模板把「相对位置」这一层固定下来，几何求解就退化成「朝向枚举 + 坐标代入」：
+可复现、可评审、可复用，也是老师建议里「布局模板是长期积累的核心资产」的落点。
+
+坐标约定
+--------
+* 槽位坐标是**器件本体中心**，y 轴向上，单位 10 mil，与工程网格一致。
+* ``rot`` 是该槽位允许的朝向集合；两脚件的天然朝向是水平（0/180），
+  竖向就是 90/270。空集合表示四向全开。
+* ``aim`` 用语义而不是引脚号写：「GND 引脚朝下」「电源引脚朝上」「排针引脚朝左」。
+  真实引脚号由脚本按网表反查，AI 不需要知道符号内部引脚排布。
+"""
+
+from __future__ import annotations
+
+import math
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Any, Iterable
+
+from .geom import abs_rect, body_bbox, exit_dirs, pin_bbox, rects_overlap, rotated_offsets
+from .patterns import is_power
+
+MARGIN = 8.0
+#: 组与组之间的最小间隙。
+GAP = 30.0
+#: 组间拼装的扫描步长（10 mil 网格的整数倍，保证坐标可读）。
+GRID = 20.0
+#: 与 design.MARGIN 保持一致的分区边距。
+
+DIRS: dict[str, tuple[float, float]] = {
+    "right": (1.0, 0.0),
+    "left": (-1.0, 0.0),
+    "up": (0.0, 1.0),
+    "down": (0.0, -1.0),
+}
+
+PLACES: tuple[str, ...] = (
+    "center", "left", "right", "above", "below",
+    "edge_left", "edge_right", "edge_top", "edge_bottom",
+)
+
+GND_NAMES = {"GND", "AGND", "DGND", "VSS", "VEE"}
+#: 电源网络前缀。``is_power`` 只认固定集合，而真实工程里到处是 ``VDD_LDO``、``+5V``
+#: 这类自定义电源名，所以这里再宽一层，避免"电源朝上"这条模板意图静默失效。
+POWER_PREFIXES = ("VDD", "VCC", "VSS", "VBAT", "VIN", "VBUS", "VREF", "+")
+
+#: 朝向打分的三个分量。aim 是模板意志，必须压过几何偏好。
+W_AIM = 20.0
+W_AXIAL = 6.0
+W_DIST = 0.05
+#: series_parallel 里「入口朝上游、出口朝下游」的偏好权重。
+W_FLOW = 12.0
+
+
+class TemplateError(ValueError):
+    """模板引用或槽位分配不合规。AI 输出错误时直接报错，不静默降级。"""
+
+
+# ---------------------------------------------------------------------------
+# 模板定义
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Slot:
+    """一个具名槽位。
+
+    两种定位方式，按优先级：
+
+    **相对定位（推荐，复合结构用）**：给 ``after`` + ``side``，
+    坐标由脚本按参照槽位**器件实际尺寸**算出，间距自动，不需要人肉估高度。
+
+    * ``after="pullup"``、``side="below"``：放在该槽位器件正下方
+    * ``side="right"``：放正右侧，与参照器件**同高**
+    * ``offset``：沿垂直于 side 的方向微调（below/above 时调横向，left/right 时调纵向）
+
+    相对定位还会做**公共节点对齐**：若本槽位与参照槽位共享一个非 GND 网络
+    （复位电路里的 NRST），就把两者的该网引脚对齐到同一条线，
+    这样一条水平主干带两个分支就能连完，不用绕线。
+
+    **绝对定位**：给 ``x`` / ``y``（本体中心，y 轴向上）。整组没有相对关系时用。
+
+    ``repeat=True`` 的槽位可以接纳多个器件，第 i 个实例的坐标是
+    ``(x + i*step.x, y + i*step.y)``；顺序由 AI 在 ``slots`` 里的书写顺序决定。
+    """
+
+    name: str
+    desc: str = ""
+    x: float = 0.0
+    y: float = 0.0
+    rot: tuple[float, ...] = ()
+    aim: tuple[tuple[str, str], ...] = ()
+    step: tuple[float, float] = (0.0, 0.0)
+    repeat: bool = False
+    #: 相对定位的参照槽位名；空表示绝对定位
+    after: str = ""
+    #: 相对参照槽位的方位
+    side: str = "below"
+    #: 垂直于 side 方向的微调量
+    offset: float = 0.0
+    #: 相对定位时与参照器件的间隙（单位 10 mil）
+    gap: float = 24.0
+    #: 拓扑角色，用于 ``requires_slots=False`` 时**自动认领**器件：
+    #:   ``series`` 串在通路里的元件（两端都不接 GND / 电源）
+    #:   ``shunt``  分路到地的元件（一端接 GND）
+    #: 这样 AI 只列 members 就行，不用把"哪个是晶振、哪个是负载电容"再写一遍。
+    role: str = ""
+
+    @property
+    def aim_map(self) -> dict[str, str]:
+        return dict(self.aim)
+
+    @property
+    def relative(self) -> bool:
+        return bool(self.after)
+
+    def rotations(self) -> tuple[float, ...]:
+        return self.rot or (0.0, 90.0, 180.0, 270.0)
+
+    def at(self, index: int) -> tuple[float, float]:
+        return (self.x + self.step[0] * index, self.y + self.step[1] * index)
+
+
+@dataclass(frozen=True)
+class Template:
+    name: str
+    desc: str
+    slots: tuple[Slot, ...]
+    default_place: str = "right"
+    #: 组内布局方式：
+    #:   ``slots``           按槽位坐标 / 相对关系摆（默认）
+    #:   ``series_parallel`` 从网表推串并联树，按**引脚级对齐**摆
+    #:   ``bridge_4arm``     从网表推四臂桥，按引脚级对齐摆成矩形
+    topology: str = "slots"
+    #: 串联主轴：``y`` 电源在上、GND 在下；``x`` 信号从左到右
+    axis: str = "y"
+    #: 串联相邻器件之间，一个的引脚到下一个的引脚的距离。
+    #: 30 是实测下限附近的值：复位电路的 R/SW 本体间隙约 10 单位，
+    #: 再小（22 以下）两者本体就会贴上甚至重叠。
+    pin_gap: float = 30.0
+    #: 并联支路之间的横向间隙
+    branch_gap: float = 46.0
+    #: 是否必须给 ``slots`` 分配。拓扑能把角色全部推导出来的模板可以置 False：
+    #: 让 AI 只列 ``members``，少写一份必然与网表重复的信息。
+    requires_slots: bool = True
+    #: 桥式布局：中点上下偏移（中点到臂的中点引脚的距离）
+    mid_offset: float = 25.0
+    #: 桥式布局：两列的最小间距；0 表示「就用横臂自身的引脚间距」（推荐，零短接）
+    column_gap: float = 0.0
+    #: 串并联的源端/汇端网络。留空时按惯例推断（非 GND 的电源网 → GND）。
+    #: 晶振这类**组内没有电源**的 Pi 网络必须显式指定，否则推断失败。
+    source: str = ""
+    sink: str = ""
+    #: 分路器件（一端接 GND）**挂到链上节点**，而不是沿串联主轴堆下去。
+    #:
+    #: Pi 网络是典型例子：``parallel(C1, series(Y, C2))`` 里 C2 是挂在出口
+    #: 节点 OSC_OUT 上的分路电容，不是"串联链的下一级"。按串联堆叠会让 C2.1
+    #: 比 Y.2 低一整个 pin_gap，两个接口点因此高低不齐，接芯片时导线要连拐三个弯。
+    #: 开启后分路器件横贴在节点所在的那条线下方，与节点引脚同高。
+    shunt_attach: bool = False
+    #: 容器模板：子块的布局方式见 ``children``。非容器模板此项为空。
+    #: 容器只决定**子块整体放哪**，不重排子块内部——组内相对关系仍归子块自己的 solver。
+    container: bool = False
+    #: 容器：贴边间隙（子块外圈到芯片外圈的距离）
+    side_gap: float = 40.0
+    #: 容器：内圈与外圈之间的间距
+    ring_gap: float = 40.0
+    #: 容器：只接电源/GND 的子块（去耦、LED、独立子电路）默认放哪。
+    #: ``below`` = 芯片下方；``keep`` = 保持原位不动。
+    power_place: str = "keep"
+
+    @property
+    def slot_names(self) -> tuple[str, ...]:
+        return tuple(s.name for s in self.slots)
+
+    def slot(self, name: str) -> Slot:
+        for s in self.slots:
+            if s.name == name:
+                return s
+        raise TemplateError(
+            f"模板 {self.name} 没有槽位 {name!r}；可用槽位：{'、'.join(self.slot_names)}"
+        )
+
+    def placement_order(self) -> tuple[Slot, ...]:
+        """按相对定位依赖排出放置顺序（参照槽位必须先放）。
+
+        存在循环引用时直接报错——静默取任意顺序会让布局随机漂移，
+        而这种错误在图上表现为"莫名其妙的位置"，很难反查。
+        """
+        names = set(self.slot_names)
+        for s in self.slots:
+            if s.after and s.after not in names:
+                raise TemplateError(
+                    f"模板 {self.name} 的槽位 {s.name!r} 指向不存在的参照槽位 {s.after!r}；"
+                    f"可用槽位：{'、'.join(sorted(names))}"
+                )
+            if s.after == s.name:
+                raise TemplateError(f"模板 {self.name} 的槽位 {s.name!r} 不能以自己为参照")
+            if s.relative and s.side not in ("below", "above", "left", "right"):
+                raise TemplateError(
+                    f"模板 {self.name} 的槽位 {s.name!r} 方位 {s.side!r} 非法；"
+                    "只支持 below / above / left / right"
+                )
+        remaining = list(self.slots)
+        ordered: list[Slot] = []
+        seen: set[str] = set()
+        while remaining:
+            ready = [s for s in remaining if not s.after or s.after in seen]
+            if not ready:
+                chain = "、".join(f"{s.name}<-{s.after}" for s in remaining)
+                raise TemplateError(f"模板 {self.name} 的槽位相对依赖成环：{chain}")
+            for s in ready:
+                ordered.append(s)
+                seen.add(s.name)
+                remaining.remove(s)
+        return tuple(ordered)
+
+
+def _slots(*slots: Slot) -> tuple[Slot, ...]:
+    return tuple(slots)
+
+
+TEMPLATES: tuple[Template, ...] = (
+    Template(
+        name="chip_core",
+        desc="主芯片单独成组：芯片居中，外围二级分区围绕它拼装",
+        default_place="center",
+        slots=_slots(
+            Slot("chip", "主芯片本体", 0.0, 0.0, rot=(0.0, 180.0)),
+        ),
+    ),
+    Template(
+        name="crystal_2pin",
+        desc="两脚无源晶振 + 两颗负载电容（Pi 网络）：晶振横放居中，两颗电容竖放在两侧、"
+             "GND 朝下；这是 parallel(C1, series(Y, C2)) 的拓扑，"
+             "源端/汇端由模板指定（组内没有电源网，推断不出来）",
+        default_place="left",
+        topology="series_parallel",
+        axis="y",
+        pin_gap=30.0,
+        # 负载电容到晶振本体的**净间隙**（从本体边缘算，不是从引脚）。
+        #
+        # 这个值同时决定"两颗电容相距多远"：电容挂在晶振的两个引脚上，
+        # 而晶振两脚相距 40（符号固定），所以两电容的距离 = 晶振跨度 + 2×branch_gap。
+        # 取 0 = 电容**贴着晶振本体边缘**排，不再留空档（用户要的紧凑效果）。
+        # 再往负值走没有意义，只会让电容压进晶振。
+        branch_gap=0.0,
+        requires_slots=False,
+        # C1/C2 是挂在 OSC_IN / OSC_OUT 节点上的分路电容，不是串联链的下一级。
+        # 不挂节点，它们的引脚会比晶振低一整个 pin_gap，两条接口线高低不齐。
+        shunt_attach=True,
+        slots=_slots(
+            Slot("xtal", "晶振（横放：两端分别接 OSC_IN / OSC_OUT）", role="series",
+                 rot=(0.0, 180.0), aim=(("signal", "left"), ("signal", "right"))),
+            Slot("cap", "负载电容（竖放，GND 朝下）", role="shunt", repeat=True,
+                 rot=(90.0, 270.0), aim=(("gnd", "down"),)),
+        ),
+    ),
+    Template(
+        name="reset_block",
+        desc="复位电路（串并联复合）：上拉电阻串在电源与 NRST 之间，按键与去抖电容在 "
+             "NRST 与 GND 之间并联；拓扑从网表推导，入端引脚精确对齐、GND 各挂旗标",
+        default_place="left",
+        topology="series_parallel",
+        axis="y",
+        # 串联链（R → SW）的竖直间距。30 时 R/SW 本体间隙约 10 单位；
+        # 再小（22）两者本体就会贴上，18 直接重叠。
+        pin_gap=30.0,
+        # 并联支路（SW 与 C）的横向间距。
+        branch_gap=40.0,
+        slots=_slots(
+            Slot("pullup", "复位上拉电阻（串在电源与 NRST 之间）",
+                 0.0, 0.0, rot=(90.0, 270.0), aim=(("power", "up"), ("signal", "down"))),
+            Slot("button", "复位按键（NRST → GND）",
+                 0.0, 0.0, rot=(90.0, 270.0), aim=(("signal", "up"), ("gnd", "down"))),
+            Slot("cap", "去抖电容（与按键并联：NRST → GND）",
+                 0.0, 0.0, rot=(90.0, 270.0), aim=(("signal", "up"), ("gnd", "down"))),
+        ),
+    ),
+    Template(
+        name="osc_4pin_passive",
+        desc="四脚无源晶振：两个电极脚各带一颗负载电容到 GND，两个外壳地脚各自接地；"
+             "电极在封装里是对角分布的，两颗电容因此一高一低、各自水平直出（零折弯）",
+        default_place="left",
+        topology="osc_4pin_passive",
+        requires_slots=False,
+        branch_gap=15.0,
+        slots=_slots(
+            Slot("xtal", "四脚无源晶振（2 电极 + 2 外壳地）", rot=(0.0, 180.0)),
+            Slot("cap", "负载电容（每电极一颗，接 GND）", repeat=True,
+                 rot=(0.0, 180.0), aim=(("gnd", "left"),)),
+        ),
+    ),
+    Template(
+        name="osc_4pin_active",
+        desc="四脚有源晶振：左侧 VCC（可带电源去耦电容）+ EN，右侧 OUT（可带源端匹配电阻）+ GND；"
+             "EN 接地/拉高/悬空由设计决定，两个「可带」的器件都是可选项",
+        default_place="left",
+        topology="osc_4pin_active",
+        requires_slots=False,
+        # 从晶振**本体边缘**到附件本体边缘的净隙。
+        #
+        # 15 实测能稳定写入（本体间留有实距）；调到 20 会让布线的 GND 线
+        # 恰好从 C36.2 引脚中段穿过，触发 `L0.PIN_ON_SEGMENT` 而整页回滚。
+        # 占位框（含 PAD 外扩 10）在 15 时会压 3 个单位，但那是**软约束**：
+        # 判碰撞看本体，本体之间是分开的。
+        branch_gap=15.0,
+        slots=_slots(
+            Slot("osc", "四脚有源晶振（VCC/GND/OUT/EN）", rot=(0.0, 180.0)),
+            Slot("cap", "电源去耦电容（可选，接 VCC 与 GND）", repeat=True),
+            Slot("series", "源端匹配电阻（可选，如 33Ω，串在 OUT 上）"),
+        ),
+    ),
+    Template(
+        name="chip_container",
+        desc="芯片容器：芯片居中，外围子块按**信号脚所在的侧**自动分配（左/右），"
+             "只接电源或悬空的子块按 power_place 处理（below 或保持原位）；"
+             "容器只平移子块，不重排组内",
+        default_place="center",
+        topology="chip_container",
+        container=True,
+        side_gap=40.0,
+        ring_gap=40.0,
+        # 只接电源/GND 或悬空的子块**保持原位**，留给人工布局
+        power_place="keep",
+        slots=_slots(
+            Slot("chip", "主芯片（容器锚点）", 0.0, 0.0, rot=(0.0, 180.0)),
+        ),
+    ),
+    Template(
+        name="chip_container_below",
+        desc="同 chip_container，但只接电源/GND 的子块（去耦、LED 等）统一放到芯片下方",
+        default_place="center",
+        topology="chip_container",
+        container=True,
+        side_gap=40.0,
+        ring_gap=40.0,
+        power_place="below",
+        slots=_slots(
+            Slot("chip", "主芯片（容器锚点）", 0.0, 0.0, rot=(0.0, 180.0)),
+        ),
+    ),
+    Template(
+        name="led_branch",
+        desc="LED 支路：限流电阻在上、LED 在下，电源朝上、GND 朝下",
+        default_place="right",
+        slots=_slots(
+            Slot("resistor", "限流电阻（电源朝上）", 0.0, 40.0,
+                 rot=(90.0, 270.0), aim=(("power", "up"),)),
+            Slot("led", "发光二极管（GND 朝下）", 0.0, -40.0,
+                 rot=(90.0, 270.0), aim=(("gnd", "down"),)),
+        ),
+    ),
+    Template(
+        name="decoupling_row",
+        desc="去耦电容排：竖放一列，电源朝上、GND 朝下，贴在芯片下方",
+        default_place="below",
+        slots=_slots(
+            Slot("cap", "去耦电容（竖放，电源朝上、GND 朝下）", 0.0, 0.0,
+                 rot=(90.0, 270.0), aim=(("power", "up"), ("gnd", "down")),
+                 step=(30.0, 0.0), repeat=True),
+        ),
+    ),
+    Template(
+        name="header_pins_left",
+        desc="排针：竖排，引脚朝左（放在分区右侧，引脚朝内）",
+        default_place="edge_right",
+        slots=_slots(
+            Slot("pins", "排针（引脚朝左）", 0.0, 0.0,
+                 rot=(0.0,), aim=(("pins", "left"),)),
+        ),
+    ),
+    Template(
+        name="header_pins_right",
+        desc="排针：竖排，引脚朝右（放在分区左侧，引脚朝内）",
+        default_place="edge_left",
+        slots=_slots(
+            Slot("pins", "排针（引脚朝右）", 0.0, 0.0,
+                 rot=(180.0,), aim=(("pins", "right"),)),
+        ),
+    ),
+    Template(
+        name="ldo_3pin",
+        desc="三端稳压：芯片居中，输入/输出电容在两侧、GND 朝下",
+        default_place="right",
+        slots=_slots(
+            Slot("regulator", "稳压芯片", 0.0, 0.0, rot=(0.0,)),
+            Slot("cin", "输入电容（GND 朝下）", -95.0, 40.0,
+                 rot=(90.0, 270.0), aim=(("gnd", "down"),)),
+            Slot("cout", "输出电容（GND 朝下）", 65.0, 40.0,
+                 rot=(90.0, 270.0), aim=(("gnd", "down"),)),
+        ),
+    ),
+    Template(
+        name="row_2pin",
+        desc="两脚件横排（无特定方向要求时的兜底模板）",
+        default_place="below",
+        slots=_slots(
+            Slot("cell", "两脚器件（竖放，GND 朝下）", 0.0, 0.0,
+                 rot=(90.0, 270.0), aim=(("gnd", "down"),),
+                 step=(40.0, 0.0), repeat=True),
+        ),
+    ),
+    Template(
+        name="bridge_4arm",
+        desc="四臂桥（惠斯通/整流桥）：两个中点左/右、两条供电轨上/下，横臂水平跨接中点；"
+             "拓扑从网表推导，五件全部引脚级对齐成矩形",
+        default_place="below",
+        topology="bridge_4arm",
+        requires_slots=False,
+        column_gap=0.0,
+        mid_offset=25.0,
+        slots=_slots(
+            Slot("arm", "四个桥臂（顺序无关，角色由网表推导）",
+                 rot=(90.0, 270.0), repeat=True),
+            Slot("cross", "横臂：跨接两个中点的那个器件", rot=(0.0, 180.0)),
+        ),
+    ),
+    Template(
+        name="series_chain",
+        desc="两脚件竖向串联：电源在上、GND 在下",
+        default_place="right",
+        slots=_slots(
+            Slot("cell", "串联器件（竖放）", 0.0, 0.0,
+                 rot=(90.0, 270.0), aim=(("power", "up"), ("gnd", "down")),
+                 step=(0.0, -60.0), repeat=True),
+        ),
+    ),
+)
+
+TEMPLATE_MAP: dict[str, Template] = {t.name: t for t in TEMPLATES}
+
+
+def template_names() -> tuple[str, ...]:
+    return tuple(t.name for t in TEMPLATES)
+
+
+def get_template(name: str) -> Template:
+    tpl = TEMPLATE_MAP.get(str(name or ""))
+    if tpl is None:
+        raise TemplateError(
+            f"未知模板 {name!r}；可用模板：{'、'.join(template_names())}"
+        )
+    # topology 在取得模板时校验，而不是在 import 期校验：
+    # TEMPLATES 定义在 solver 注册之前，import 期校验会因为注册表还空着而全部失败。
+    if tpl.topology not in TOPOLOGY_SOLVERS:
+        raise TemplateError(
+            f"模板 {tpl.name!r} 声明了未注册的 topology={tpl.topology!r}；"
+            f"已注册：{'、'.join(topology_names())}"
+        )
+    return tpl
+
+
+def template_catalog() -> list[dict[str, Any]]:
+    """给 AI 审阅用的模板清单（含槽位的语义说明，不含绝对坐标以外的几何）。"""
+    out = []
+    for t in TEMPLATES:
+        out.append({
+            "name": t.name,
+            "desc": t.desc,
+            "topology": t.topology,
+            "default_place": t.default_place,
+            "slots": [
+                {
+                    "name": s.name,
+                    "desc": s.desc,
+                    "repeat": s.repeat,
+                    "role": s.role,
+                    "aim": s.aim_map,
+                    "after": s.after,
+                    "side": s.side if s.relative else "",
+                }
+                for s in t.slots
+            ],
+            "requires_slots": t.requires_slots,
+            "source": t.source,
+            "sink": t.sink,
+        })
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 网表辅助
+# ---------------------------------------------------------------------------
+
+def _pin_net_map(nets: dict[str, list[str]]) -> dict[tuple[str, str], str]:
+    out: dict[tuple[str, str], str] = {}
+    for net, pins in nets.items():
+        for item in pins:
+            if "." not in str(item):
+                continue
+            ref, num = str(item).split(".", 1)
+            out[(ref, num)] = net
+    return out
+
+
+def _role_of(net: str | None) -> str:
+    """引脚网络的角色：gnd / power / signal。"""
+    if not net:
+        return ""
+    up = net.strip().upper()
+    if up in GND_NAMES or up.endswith("GND"):
+        return "gnd"
+    if is_power(net) or up.startswith(POWER_PREFIXES):
+        return "power"
+    return "signal"
+
+
+def _aim_pins(slot: Slot, comp, pin_net: dict[tuple[str, str], str]) -> dict[str, str]:
+    """把语义 aim（gnd/power/signal/pins/引脚号）展开成 {引脚号: 方向}。"""
+    out: dict[str, str] = {}
+    for key, want in slot.aim_map.items():
+        if want not in DIRS:
+            raise TemplateError(
+                f"模板 {slot.name} 的 aim 方向 {want!r} 非法；只支持 {'、'.join(DIRS)}"
+            )
+        if key == "pins":
+            for pin in comp.part.pins:
+                out[pin.number] = want
+            continue
+        for pin in comp.part.pins:
+            if key in ("gnd", "power", "signal"):
+                if _role_of(pin_net.get((comp.ref, pin.number))) == key:
+                    out[pin.number] = want
+            elif key == pin.number:
+                out[pin.number] = want
+    return out
+
+
+def _members_from_slots(raw_group: dict[str, Any], tpl: Template) -> list[str]:
+    """从 ``slots`` 写法反推成员列表（顺序：先按模板槽位，再按书写顺序）。"""
+    raw = raw_group.get("slots")
+    if raw is None:
+        raw = raw_group.get("assign")
+    if not raw:
+        return []
+    slot_names = set(tpl.slot_names)
+    found: list[str] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict) and item.get("ref"):
+                found.append(str(item["ref"]).strip())
+    elif isinstance(raw, dict):
+        for key, val in raw.items():
+            k = str(key).strip()
+            if isinstance(val, str):
+                found.append(val.strip() if k in slot_names else k)
+            elif isinstance(val, (list, tuple)):
+                found.extend(str(r).strip() for r in val)
+    seen: set[str] = set()
+    out: list[str] = []
+    for ref in found:
+        if ref and ref not in seen:
+            seen.add(ref)
+            out.append(ref)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 槽位分配
+# ---------------------------------------------------------------------------
+
+def normalize_assignment(raw_group: dict[str, Any], members: list[str],
+                         tpl: Template) -> list[tuple[str, str]]:
+    """把 ``slots`` 写法归一成 [(ref, slot_name)]，顺序即 repeat 槽位的实例顺序。
+
+    支持三种写法（同一份 spec 里可以混用）：
+
+    .. code-block:: json
+
+        "slots": {"Y1": "xtal", "C1": "cap", "C2": "cap"}   // ref -> 槽位
+        "slots": {"xtal": "Y1", "cap": ["C1", "C2"]}        // 槽位 -> ref(s)
+        "slots": [{"ref": "C1", "slot": "cap"}, ...]        // 数组形式
+
+    键同形（既是槽位名又是位号）时按**槽位名**解释，因为模板槽位名是受控词汇。
+    """
+    raw = raw_group.get("slots")
+    if raw is None:
+        raw = raw_group.get("assign")
+    if raw is None or raw == {}:
+        raise TemplateError(
+            f"二级分区 {raw_group.get('label')!r} 用了模板 {tpl.name}，但没有给 slots 分配"
+        )
+
+    slot_names = set(tpl.slot_names)
+    pairs: list[tuple[str, str]] = []
+    if isinstance(raw, list):
+        for idx, item in enumerate(raw, start=1):
+            if not isinstance(item, dict):
+                raise TemplateError(f"slots[{idx}] 必须是对象")
+            ref = str(item.get("ref") or "").strip()
+            slot = str(item.get("slot") or "").strip()
+            if not ref or not slot:
+                raise TemplateError(f"slots[{idx}] 需要 ref 与 slot")
+            pairs.append((ref, slot))
+    elif isinstance(raw, dict):
+        for key, val in raw.items():
+            k = str(key).strip()
+            if isinstance(val, str):
+                if k in slot_names:
+                    pairs.append((val.strip(), k))
+                else:
+                    pairs.append((k, val.strip()))
+            elif isinstance(val, (list, tuple)):
+                if k not in slot_names:
+                    raise TemplateError(
+                        f"slots 里 {k!r} 的值是数组，只能挂在槽位名下；"
+                        f"{tpl.name} 的槽位：{'、'.join(tpl.slot_names)}"
+                    )
+                pairs.extend((str(r).strip(), k) for r in val)
+            else:
+                raise TemplateError(f"slots[{k!r}] 的值必须是字符串或数组")
+    else:
+        raise TemplateError("slots 必须是对象或数组")
+
+    # 校验
+    known = set(members)
+    seen: dict[str, int] = {}
+    counts = Counter(slot for _ref, slot in pairs)
+    for ref, slot in pairs:
+        if slot not in slot_names:
+            raise TemplateError(
+                f"分区 {raw_group.get('label')!r} 引用了不存在的槽位 {slot!r}；"
+                f"模板 {tpl.name} 的槽位：{'、'.join(tpl.slot_names)}"
+            )
+        if ref not in known:
+            raise TemplateError(f"槽位 {slot} 的成员 {ref!r} 不在该分区 members 里")
+        if seen.get(ref):
+            raise TemplateError(f"{ref} 被分配到多个槽位")
+        seen[ref] = 1
+    for slot_name, n in counts.items():
+        if n > 1 and not tpl.slot(slot_name).repeat:
+            raise TemplateError(
+                f"槽位 {slot_name} 不允许多个器件（需要一槽多件请在模板里标 repeat）"
+            )
+    missing = [m for m in members if not seen.get(m)]
+    if missing:
+        raise TemplateError(
+            f"分区 {raw_group.get('label')!r} 有器件没有分配槽位：{'、'.join(missing)}"
+        )
+    return pairs
+
+
+# ---------------------------------------------------------------------------
+# 组内几何
+# ---------------------------------------------------------------------------
+
+def _orientation_candidates(comp, slot: Slot) -> list[tuple[float, bool]]:
+    rots = slot.rotations()
+    mirrors = (False, True) if len(comp.part.pins) <= 4 else (False,)
+    return [(rot, mir) for rot in rots for mir in mirrors]
+
+
+def _score_orientation(comp, rot: float, mirror: bool, slot_xy: tuple[float, float],
+                       aim: dict[str, str], placed_pins: dict[str, list[tuple[float, float]]],
+                       pin_net: dict[tuple[str, str], str]) -> tuple[float, float, float, float]:
+    """打分：aim 满足度 > 与已放置伙伴同轴 > 距离近。"""
+    offs = rotated_offsets(comp.part, rot, mirror)
+    box = pin_bbox(comp.part, rot, mirror)
+    exits = exit_dirs(comp.part, rot, mirror)
+    cx = (box[0] + box[2]) / 2.0
+    cy = (box[1] + box[3]) / 2.0
+    pos = {num: (slot_xy[0] + ox - cx, slot_xy[1] + oy - cy) for num, (ox, oy) in offs.items()}
+
+    aim_score = 0.0
+    for num, want in aim.items():
+        got = exits.get(num)
+        aim_score += W_AIM if got == DIRS[want] else -W_AIM
+
+    axial = 0.0
+    dist = 0.0
+    for num, xy in pos.items():
+        net = pin_net.get((comp.ref, num))
+        if not net or _role_of(net) == "gnd":
+            continue
+        best: tuple[int, float] | None = None
+        for other in placed_pins.get(net, ()):   # 同网已放置伙伴
+            d = abs(xy[0] - other[0]) + abs(xy[1] - other[1])
+            same_row = abs(xy[1] - other[1]) < 1e-6
+            same_col = abs(xy[0] - other[0]) < 1e-6
+            cand = (0 if (same_row or same_col) else 1, d)
+            if best is None or cand < best:
+                best = cand
+        if best is not None:
+            axial += W_AXIAL if best[0] == 0 else 0.0
+            dist += best[1]
+    return (aim_score, axial, dist, 0.0)
+
+
+@dataclass
+class Fragment:
+    """一个二级分区布局产出的几何片段。
+
+    这是模板系统的**唯一输出契约**：槽位、串并联、桥式……每种叶子形态各自算完，
+    都归约成同一个 Fragment，上层拼装只看这个结构，不需要知道下面用的是哪种算法。
+
+    ``anchors`` 是这次升级的关键：``net -> 该网络在本片段内的所有引脚绝对坐标``。
+    有了它，上层才能把「子块某个网络的引脚」对准「父块某个引脚」。
+    之前 solver 只返回 ``(instances, entries)``，内部算出来的引脚位置全被丢掉，
+    所以只能按**包围盒中心**对齐——晶振符号高度一变就错位。
+    """
+
+    comps: list[Any]
+    bbox: tuple[float, float, float, float]
+    anchors: dict[str, list[tuple[float, float]]] = field(default_factory=dict)
+    entries: list[dict[str, Any]] = field(default_factory=list)
+    instances: list[tuple[Any, int, str]] = field(default_factory=list)
+    #: 容器专用：**不归容器管**的器件（保持原位，留给人工布局）。
+    #: 它们不在 ``comps`` 里，所以不会被容器平移；但也不算"未分配"。
+    untouched: list[Any] = field(default_factory=list)
+    #: 容器专用：保持原位的子块名，用于报告。
+    kept_labels: list[str] = field(default_factory=list)
+    #: solver 想告诉上层的提示（挤不下、保持原位等），由 plan_layout 汇总。
+    warnings: list[str] = field(default_factory=list)
+    #: 引脚→网络映射。``rotate`` 要用它从引脚偏移重算锚点。
+    pin_net: dict[tuple[str, str], str] = field(default_factory=dict)
+
+    @property
+    def width(self) -> float:
+        return self.bbox[2] - self.bbox[0]
+
+    @property
+    def height(self) -> float:
+        return self.bbox[3] - self.bbox[1]
+
+    @property
+    def center(self) -> tuple[float, float]:
+        return ((self.bbox[0] + self.bbox[2]) / 2.0, (self.bbox[1] + self.bbox[3]) / 2.0)
+
+    def translate(self, dx: float, dy: float) -> None:
+        for comp in self.comps:
+            comp.x += dx
+            comp.y += dy
+        for entry in self.entries:
+            if entry.get("x") is None:
+                continue
+            entry["x"] = round(entry["x"] + dx, 2)
+            entry["y"] = round(entry["y"] + dy, 2)
+        for pins in self.anchors.values():
+            for i, (px, py) in enumerate(pins):
+                pins[i] = (round(px + dx, 2), round(py + dy, 2))
+        x0, y0, x1, y1 = self.bbox
+        self.bbox = (x0 + dx, y0 + dy, x1 + dx, y1 + dy)
+
+    def rotate(self, degrees: float) -> None:
+        """把整个片段绕中心旋转（90° 的整数倍）。
+
+        器件位姿、锚点、包围盒一起转。用途：
+
+        * 晶振这类**横竖各有优劣**的子块，按芯片引脚走向挑一个更顺的朝向；
+        * 排针让引脚朝向芯片，而不是朝外。
+
+        位姿换算的关键：**镜像是与旋转反交换的**（``R(θ)·M = M·R(-θ)``），所以
+
+        * 不镜像：``rot' = rot + θ``
+        * 镜像：　``rot' = rot - θ``
+
+        镜像位本身不变。写错这一条，旋转后的器件引脚会镜像翻反。
+        """
+        k = int(round(float(degrees) / 90.0)) % 4
+        if k == 0:
+            return
+        theta = 90.0 * k
+        cx, cy = self.center
+
+        def rot_pt(px: float, py: float) -> tuple[float, float]:
+            dx, dy = px - cx, py - cy
+            for _ in range(k):
+                dx, dy = -dy, dx
+            return round(cx + dx, 2), round(cy + dy, 2)
+
+        for comp in self.comps:
+            comp.x, comp.y = rot_pt(comp.x, comp.y)
+            old = float(comp.rotation or 0.0)
+            comp.rotation = (old - theta if comp.mirror else old + theta) % 360.0
+            comp.bbox = pin_bbox(comp.part, comp.rotation, comp.mirror)
+        for entry in self.entries:
+            if entry.get("x") is None:
+                continue
+            entry["x"], entry["y"] = rot_pt(entry["x"], entry["y"])
+            old = float(entry.get("rotation") or 0.0)
+            entry["rotation"] = (old - theta if entry.get("mirror") else old + theta) % 360.0
+        # 锚点从**引脚偏移**重算，不直接转坐标：符号的 (rot,mirror) 才是权威，
+        # 直接转点会在镜像件上与器件几何失配。
+        self.anchors = {}
+        for comp in self.comps:
+            offs = rotated_offsets(comp.part, comp.rotation, comp.mirror)
+            for num, (ox, oy) in offs.items():
+                net = self.pin_net.get((comp.ref, num))
+                if net:
+                    self.anchors.setdefault(net, []).append(
+                        (round(comp.x + ox, 2), round(comp.y + oy, 2))
+                    )
+        self.recompute_bbox()
+
+    def nets(self) -> set[str]:
+        return set(self.anchors)
+
+    def recompute_bbox(self) -> None:
+        """器件被外部直接改过位姿后，重算 bbox 与 anchors。"""
+        if not self.comps:
+            return
+        xs0 = [c.x + c.bbox[0] for c in self.comps]
+        ys0 = [c.y + c.bbox[1] for c in self.comps]
+        xs1 = [c.x + c.bbox[2] for c in self.comps]
+        ys1 = [c.y + c.bbox[3] for c in self.comps]
+        xs0.append(min(c.x for c in self.comps))
+        xs1.append(max(c.x for c in self.comps))
+        ys0.append(min(c.y for c in self.comps))
+        ys1.append(max(c.y for c in self.comps))
+        self.bbox = (min(xs0), min(ys0), max(xs1), max(ys1))
+
+    def nearest_anchor(self, net: str,
+                       target: tuple[float, float] | None = None
+                       ) -> tuple[float, float] | None:
+        """该网络在本片段内的一个引脚；给了 target 就取曼哈顿距离最近的那个。"""
+        pins = self.anchors.get(net) or []
+        if not pins:
+            return None
+        if target is None:
+            return pins[0]
+        return min(pins, key=lambda p: abs(p[0] - target[0]) + abs(p[1] - target[1]))
+
+    def signal_anchors(self) -> dict[str, list[tuple[float, float]]]:
+        return {n: p for n, p in self.anchors.items() if _role_of(n) == "signal"}
+
+
+@dataclass
+class SolveContext:
+    """一次组内布局求解的全部输入。
+
+    solver 只依赖这个结构，不再直接吃 ``(tpl, grouped, by_ref, pin_net, nets)``
+    五个位置参数——新增一种形态时不用猜参数顺序，也不会因为加字段改所有调用点。
+    """
+
+    tpl: "Template"
+    grouped: dict[str, list[str]]
+    by_ref: dict[str, Any]
+    pin_net: dict[tuple[str, str], str]
+    nets: dict[str, list[str]]
+    pins_by_ref: dict[str, list[str]] = field(default_factory=dict)
+    #: 无名网络的引脚分组：合成标识 -> [REF.PIN]。真实工程的连通关系经常没有网名，
+    #: 桥式这类"按连接形状识别"的拓扑必须能读它们，否则非得先手工命名才能布局。
+    net_groups: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    #: 容器模板的子块 spec 列表（每个元素与 ``layout_groups`` 的元素同构）。
+    children: list[dict[str, Any]] = field(default_factory=list)
+    #: 子块回调：``fn(raw_child_spec) -> GroupPlan``。由 ``_plan_group`` 注入，
+    #: 让容器能递归复用同一套模板解析，而不用把逻辑抄一遍。
+    plan_child: Any = None
+    #: 目标分区。容器要把芯片居中、把子块夹在分区内，需要知道边界。
+    region: Any = None
+    #: 全部器件在**任何 solver 动手之前**的位姿：ref -> (x, y, rotation, mirror)。
+    #: 容器用它把"保持原位"的子块还原回去——子块 solver 都在原点附近排版，
+    #: 不还原就等于把人家搬到原点去了。
+    #: 存**锚点+朝向**而不是包围盒：包围盒口径（含不含 PAD）容易和 solver 不一致，
+    #: 锚点是器件自身的属性，还原时不失真。
+    orig_poses: dict[str, tuple[float, float, float, bool]] = field(default_factory=dict)
+
+    def ordered_refs(self) -> list[str]:
+        """按槽位声明顺序（含相对依赖拓扑序）展开的位号列表。"""
+        out: list[str] = []
+        for slot in self.tpl.placement_order():
+            out.extend(self.grouped.get(slot.name, []))
+        return out
+
+
+#: 组内布局方式注册表：``topology`` 名 -> solver。
+#: 新增 bridge / ladder / star 时只要写一个 solver 并 ``@register_topology("...")``，
+#: 不需要改动分派处（原来是 ``if tpl.topology == "series_parallel":`` 一行硬编码）。
+TOPOLOGY_SOLVERS: dict[str, "SolverFn"] = {}
+
+
+def register_topology(name: str):
+    """把一个 solver 注册成 ``topology=<name>``。"""
+    def deco(fn: "SolverFn") -> "SolverFn":
+        TOPOLOGY_SOLVERS[str(name)] = fn
+        return fn
+    return deco
+
+
+def topology_names() -> tuple[str, ...]:
+    return tuple(sorted(TOPOLOGY_SOLVERS))
+
+
+def get_topology_solver(name: str) -> "SolverFn":
+    solver = TOPOLOGY_SOLVERS.get(str(name or ""))
+    if solver is None:
+        raise TemplateError(
+            f"未知的组内布局方式 topology={name!r}；已注册：{'、'.join(topology_names())}"
+        )
+    return solver
+
+
+@dataclass
+class GroupPlan:
+    label: str
+    template: str
+    place: str
+    fragment: Fragment
+    zone: list[float] | None = None
+    #: ``place`` 是用户显式写的（True）还是模板默认值（False）。
+    #: 容器只尊重**显式**的方位；模板默认值只是兜底，不能当成设计意图。
+    place_explicit: bool = False
+
+    @property
+    def comps(self) -> list[Any]:
+        return self.fragment.comps
+
+    @property
+    def entries(self) -> list[dict[str, Any]]:
+        return self.fragment.entries
+
+    @property
+    def bbox(self) -> tuple[float, float, float, float]:
+        return self.fragment.bbox
+
+    @property
+    def ports(self) -> dict[str, list[tuple[float, float]]]:
+        """该组对外的接口引脚：net -> [(x, y)]，随 translate 一起更新。"""
+        return self.fragment.anchors
+
+    @property
+    def width(self) -> float:
+        return self.fragment.width
+
+    @property
+    def height(self) -> float:
+        return self.fragment.height
+
+    @property
+    def center(self) -> tuple[float, float]:
+        return self.fragment.center
+
+    def translate(self, dx: float, dy: float) -> None:
+        self.fragment.translate(dx, dy)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "label": self.label,
+            "template": self.template,
+            "place": self.place,
+            "bbox": [round(v, 2) for v in self.bbox],
+            "ports": {net: len(pins) for net, pins in sorted(self.ports.items())},
+            "slots": self.entries,
+        }
+
+
+def _slot_order(tpl: Template) -> tuple[Slot, ...]:
+    """兼容旧调用：等价于 ``Template.placement_order()``。"""
+    return tpl.placement_order()
+
+
+def _probe_xy(slot: Slot, ref_comp) -> tuple[float, float]:
+    """相对定位槽位在"还没定坐标"阶段的估计中心，只用于朝向打分。"""
+    x0, y0, x1, y1 = abs_rect(ref_comp.bbox, ref_comp.x, ref_comp.y)
+    cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+    d = {"below": (0.0, -120.0), "above": (0.0, 120.0),
+         "left": (-170.0, 0.0), "right": (170.0, 0.0)}[slot.side]
+    return (cx + d[0] + (slot.offset if slot.side in ("below", "above") else 0.0),
+            cy + d[1] + (slot.offset if slot.side in ("left", "right") else 0.0))
+
+
+def _relative_xy(slot: Slot, comp, ref_comp,
+                 align: tuple[str, float] | None = None) -> tuple[float, float]:
+    """按参照器件的**实际包围盒**算相对坐标，间距自动跟随器件尺寸。
+
+    这是复合布局的关键：上拉电阻、按键、电容的符号高度各不相同，
+    写死绝对坐标必然重叠或拉出大缝；用尺寸推导就永远贴合。
+
+    ``align`` = ``(net, 本器件该网引脚相对中心的偏移)``：并联支路只把中心对齐
+    是不够的——按键符号 80 高、电容 60 高，中心齐了但引脚差 10 个单位，
+    节点上就出现小台阶。给定 align 时改用**引脚对齐**，接头才是一条直线。
+    """
+    x0, y0, x1, y1 = abs_rect(ref_comp.bbox, ref_comp.x, ref_comp.y)
+    ref_cx, ref_cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+    w = comp.bbox[2] - comp.bbox[0]
+    h = comp.bbox[3] - comp.bbox[1]
+    gap = slot.gap
+    if slot.side in ("below", "above"):
+        cx = ref_cx + slot.offset
+        if align is not None:
+            ref_pin = align[2]          # 参照器件该网引脚（绝对坐标）
+            own_off = align[1]          # 本器件该网引脚相对本体中心
+            if ref_pin is not None:
+                cx = ref_pin[0] - own_off[0]
+        if slot.side == "below":
+            return (cx, y0 - gap - h / 2.0)
+        return (cx, y1 + gap + h / 2.0)
+
+    cy = ref_cy + slot.offset
+    if align is not None:
+        ref_pin = align[2]
+        own_off = align[1]
+        if ref_pin is not None:
+            cy = ref_pin[1] - own_off[1]
+    if slot.side == "right":
+        return (x1 + gap + w / 2.0, cy)
+    return (x0 - gap - w / 2.0, cy)
+
+
+def _align_for(slot: Slot, comp, ref_comp,
+               pin_net: dict[tuple[str, str], str],
+               pins_by_ref: dict[str, list[str]]) -> tuple:
+    """为并联支路挑一个"节点网"做引脚对齐。
+
+    只在两器件恰好共享**一个**带单脚的非 GND 网时对齐——那才是"同一个节点"。
+    共享多个网（比如电源去耦排里每颗都接 +3V3/GND）时不做，否则会把
+    同排电容按引脚高矮错开，反而更乱。
+    """
+    nets = _shared_signal_nets(comp.ref, ref_comp.ref, pin_net, pins_by_ref)
+    if len(nets) != 1:
+        return ()
+    net = nets[0]
+    own = _pin_offset_of_net(comp, comp.rotation, comp.mirror, net, pin_net)
+    ref_off = _pin_offset_of_net(ref_comp, ref_comp.rotation, ref_comp.mirror, net, pin_net)
+    if own is None or ref_off is None:
+        return ()
+    ref_abs = (ref_comp.x + ref_off[0], ref_comp.y + ref_off[1])
+    return ((net, own, ref_abs),)
+
+
+def _pin_offset_of_net(comp, rot: float, mirror: bool, net: str,
+                       pin_net: dict[tuple[str, str], str]) -> tuple[float, float] | None:
+    """器件上某个网络的引脚相对本体中心的偏移；没有该网或用多脚时返回 None。"""
+    offs = rotated_offsets(comp.part, rot, mirror)
+    box = pin_bbox(comp.part, rot, mirror)
+    cx = (box[0] + box[2]) / 2.0
+    cy = (box[1] + box[3]) / 2.0
+    hits = [(offs[p.number][0] - cx, offs[p.number][1] - cy)
+            for p in comp.part.pins
+            if p.number in offs and pin_net.get((comp.ref, p.number)) == net]
+    if len(hits) != 1:
+        return None
+    return hits[0]
+
+
+def _shared_signal_nets(comp_ref: str, ref_ref: str,
+                        pin_net: dict[tuple[str, str], str],
+                        pins_by_ref: dict[str, list[str]]) -> list[str]:
+    """两个器件共享的信号网（排除 GND / 电源），用于并联支路的节点对齐。"""
+    mine = {pin_net.get((comp_ref, n)) for n in pins_by_ref.get(comp_ref, [])}
+    theirs = {pin_net.get((ref_ref, n)) for n in pins_by_ref.get(ref_ref, [])}
+    common = {n for n in (mine & theirs) if n and _role_of(n) == "signal"}
+    return sorted(common)
+
+
+def _finalize(comps: list[Any], entries: list[dict[str, Any]],
+              instances: list[tuple[Any, int, str]],
+              pin_net: dict[tuple[str, str], str]) -> Fragment:
+    """把已摆好坐标的 comps 收成一个 Fragment：包围盒 + 各网络的引脚锚点。
+
+    包围盒必须把**符号锚点**一起包进来：排针的锚点落在引脚包围盒之外，
+    而写入层按锚点判定器件归属，漏掉就会让拼装后的锚点被推出分区。
+    """
+    if not comps:
+        raise TemplateError("布局结果为空：没有任何器件被摆放")
+    xs0 = [c.x + c.bbox[0] for c in comps]
+    ys0 = [c.y + c.bbox[1] for c in comps]
+    xs1 = [c.x + c.bbox[2] for c in comps]
+    ys1 = [c.y + c.bbox[3] for c in comps]
+    xs0.append(min(c.x for c in comps))
+    xs1.append(max(c.x for c in comps))
+    ys0.append(min(c.y for c in comps))
+    ys1.append(max(c.y for c in comps))
+    bbox = (min(xs0), min(ys0), max(xs1), max(ys1))
+
+    anchors: dict[str, list[tuple[float, float]]] = {}
+    for comp in comps:
+        offs = rotated_offsets(comp.part, comp.rotation, comp.mirror)
+        for num, (ox, oy) in offs.items():
+            net = pin_net.get((comp.ref, num))
+            if net:
+                anchors.setdefault(net, []).append(
+                    (round(comp.x + ox, 2), round(comp.y + oy, 2))
+                )
+    return Fragment(comps=comps, bbox=bbox, anchors=anchors,
+                    entries=entries, instances=instances, pin_net=dict(pin_net))
+
+
+@register_topology("slots")
+def _layout_slots(ctx: SolveContext) -> Fragment:
+    """按槽位坐标 / 相对关系摆放（``topology="slots"``）。"""
+    tpl = ctx.tpl
+    by_ref = ctx.by_ref
+    pin_net = ctx.pin_net
+    pins_by_ref = ctx.pins_by_ref
+    grouped = ctx.grouped
+
+    instances: list[tuple[Slot, int, str]] = []
+    for slot in tpl.placement_order():
+        for idx, ref in enumerate(grouped.get(slot.name, [])):
+            instances.append((slot, idx, ref))
+
+    slot_refs: dict[str, list[str]] = {}
+    placed_pins: dict[str, list[tuple[float, float]]] = {}
+    entries: list[dict[str, Any]] = []
+
+    for slot, idx, ref in instances:
+        comp = by_ref[ref]
+        aim = _aim_pins(slot, comp, pin_net)
+
+        # 相对定位的槽位此刻还没有精确坐标，用参照器件中心沿方位外推一个探针点
+        # ——aim 是主导项，同轴只是 tie-break。
+        ref_comp = None
+        if slot.relative:
+            refs = slot_refs.get(slot.after) or []
+            if not refs:
+                raise TemplateError(
+                    f"槽位 {slot.name} 参照的 {slot.after!r} 还没有器件可放"
+                )
+            ref_comp = by_ref[refs[min(idx, len(refs) - 1)]]
+            probe = _probe_xy(slot, ref_comp)
+        else:
+            probe = slot.at(idx)
+
+        rot, mirror = _pick_orientation(comp, slot, aim, probe, placed_pins, pin_net)
+        comp.rotation, comp.mirror = rot, mirror
+        comp.bbox = pin_bbox(comp.part, rot, mirror)
+
+        if ref_comp is not None:
+            xy = _relative_xy(slot, comp, ref_comp,
+                              *_align_for(slot, comp, ref_comp, pin_net, pins_by_ref))
+        else:
+            xy = slot.at(idx)
+        _set_center(comp, xy[0], xy[1])
+        _record_pins(comp, rot, mirror, ref, pin_net, placed_pins)
+        slot_refs.setdefault(slot.name, []).append(ref)
+        entries.append({
+            "slot": slot.name, "index": idx, "ref": ref,
+            "x": round(comp.x, 2), "y": round(comp.y, 2),
+            "rotation": rot, "mirror": mirror,
+        })
+
+    comps = [by_ref[ref] for _slot, _idx, ref in instances]
+    return _finalize(comps, entries, instances, pin_net)
+
+
+def _pick_orientation(comp, slot: Slot, aim: dict[str, str],
+                      probe: tuple[float, float],
+                      placed_pins: dict[str, list[tuple[float, float]]],
+                      pin_net: dict[tuple[str, str], str],
+                      extra=None) -> tuple[float, bool]:
+    """枚举朝向取最优。``extra(rot, mirror) -> float`` 用于叠加额外偏好。"""
+    best: tuple[Any, float, bool] | None = None
+    for rot, mirror in _orientation_candidates(comp, slot):
+        score = _score_orientation(comp, rot, mirror, probe, aim, placed_pins, pin_net)
+        bonus = extra(rot, mirror) if extra else 0.0
+        # tie-break 也要显式：先不镜像（镜像会让符号文字翻转，同排器件看起来不一致），
+        # 再取模板列出的首选朝向。距离取整到 0.1，避免浮点噪声决定朝向。
+        key = (round(score[0] + bonus, 3), score[1], round(-score[2], 1),
+               0 if mirror else 1,
+               1 if (slot.rot and abs(rot - slot.rot[0]) < 1e-6) else 0)
+        if best is None or key > best[0]:
+            best = (key, rot, mirror)
+    assert best is not None
+    _key, rot, mirror = best
+    return rot, mirror
+
+
+def _set_center(comp, cx: float, cy: float) -> None:
+    """把器件本体中心放到 (cx, cy)。"""
+    x0, y0, x1, y1 = comp.bbox
+    comp.x = cx - (x0 + x1) / 2.0
+    comp.y = cy - (y0 + y1) / 2.0
+
+
+def _record_pins(comp, rot: float, mirror: bool, ref: str,
+                 pin_net: dict[tuple[str, str], str],
+                 sink: dict[str, list[tuple[float, float]]]) -> None:
+    for num, (ox, oy) in rotated_offsets(comp.part, rot, mirror).items():
+        net = pin_net.get((ref, num))
+        if net:
+            sink.setdefault(net, []).append((comp.x + ox, comp.y + oy))
+
+
+# ---------------------------------------------------------------------------
+# 串并联复合布局（topology="series_parallel"）
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _SpNode:
+    """串并联树的摆放结果：包围盒 + 入口引脚 + 出口引脚 + 出口网络。
+
+    ``head_box`` 是**链首器件（主干第一个 element）的本体矩形**。
+    分路器件要贴在这个本体边缘上，而不是贴整段子树的包围盒：
+    子树包围盒已经把分路件自己算进去了，拿它当基准会让两侧间隙互相挤压。
+    """
+    bbox: tuple[float, float, float, float]
+    in_xy: tuple[float, float]
+    out_xy: tuple[float, float]
+    exit_net: str
+    head_box: tuple[float, float, float, float] | None = None
+
+    @property
+    def along(self) -> tuple[float, float, float, float]:
+        """分路件的贴靠基准：链首器件本体，缺失时退回整段包围盒。"""
+        return self.head_box or self.bbox
+
+
+def _infer_signal_endpoints(comps: list[Any],
+                            pin_net: dict[tuple[str, str], str]
+                            ) -> tuple[str, str] | None:
+    """给**没有电源网**的两端口网络推断 (源端, 汇端)。
+
+    典型场景是晶振 Pi 网络：组内只有 GND 和两个信号网。
+    常规惯例（"非 GND 电源网 → GND"）必然失败，因为根本没有电源网。
+
+    判据是纯图论的：汇端取 GND；源端取"排除 GND 后、连接数最多且在排序上最靠前"
+    的那个网。Pi 网络里两个信号网是对称的——选哪个当源端只决定左右镜像，
+    电气上完全等价（两颗负载电容通常同值）。
+
+    必须**确定性**：用排序而不是遍历顺序，否则同一份工程两次跑出镜像布局。
+    """
+    ends: list[tuple[str, ...]] = []
+    for comp in comps:
+        nets = []
+        for pin in comp.part.pins:
+            net = pin_net.get((comp.ref, pin.number))
+            if not net:
+                return None
+            nets.append(net)
+        ends.append(tuple(nets))
+
+    all_nets = {n for pair in ends for n in pair}
+    gnd = sorted(n for n in all_nets if _role_of(n) == "gnd")
+    if not gnd:
+        return None
+    sink = gnd[0]
+
+    degree: dict[str, int] = {}
+    for pair in ends:
+        for n in pair:
+            degree[n] = degree.get(n, 0) + 1
+    candidates = sorted(
+        (n for n in all_nets if n != sink and _role_of(n) != "power"),
+        key=lambda n: (-degree[n], n),
+    )
+    if not candidates:
+        return None
+    return candidates[0], sink
+
+
+def _auto_assign(tpl: "Template", by_ref: dict[str, Any],
+                 pin_net: dict[tuple[str, str], str],
+                 ) -> list[tuple["Slot", int, str]]:
+    """没有 slots 分配时，按 ``Slot.role`` 把器件自动认领到槽位。
+
+    判据只看网络角色，不看位号前缀（``Y``/``C`` 这类命名习惯因工程而异）：
+
+    * ``series`` —— 两端都不接 GND / 电源，串在通路里（晶振本体）
+    * ``shunt``  —— 恰好一端接 GND，是分路到地的元件（负载电容）
+
+    认领结果按位号排序，保证可复现。
+    """
+    role_slots = [s for s in tpl.slots if s.role]
+    generic = [s for s in tpl.slots if not s.role]
+
+    def nets_of(ref: str) -> list[str]:
+        return [pin_net[(ref, p.number)] for p in by_ref[ref].part.pins
+                if (ref, p.number) in pin_net]
+
+    def role_of(ref: str) -> str:
+        nets = nets_of(ref)
+        if not nets:
+            return ""
+        has_gnd = any(_role_of(n) == "gnd" for n in nets)
+        has_power = any(_role_of(n) == "power" for n in nets)
+        if has_gnd:
+            return "shunt"
+        if has_power:
+            return ""            # 接电源的既不是串联主干也不是分路
+        return "series" if len(nets) == len(set(nets)) else ""
+
+    instances: list[tuple[Slot, int, str]] = []
+    counters: dict[str, int] = {}
+    unclaimed: list[str] = []
+    for ref in sorted(by_ref):
+        role = role_of(ref)
+        slot = next((s for s in role_slots if s.role == role
+                     and (s.repeat or counters.get(s.name, 0) == 0)), None)
+        if slot is None:
+            unclaimed.append(ref)
+            continue
+        idx = counters.get(slot.name, 0)
+        counters[slot.name] = idx + 1
+        instances.append((slot, idx, ref))
+
+    if unclaimed:
+        if not generic:
+            raise TemplateError(
+                f"模板 {tpl.name} 没有可认领 {'、'.join(unclaimed)} 的槽位；"
+                f"可用角色：{'、'.join(sorted({s.role for s in role_slots})) or '无'}。"
+                "请在 layout_groups 里显式给 slots 分配"
+            )
+        slot = generic[0]
+        for ref in unclaimed:
+            idx = counters.get(slot.name, 0)
+            counters[slot.name] = idx + 1
+            instances.append((slot, idx, ref))
+    return instances
+
+
+def merge_net_sources(groups: dict[str, list[tuple[str, str]]],
+                      declared: dict[str, list[str]],
+                      ) -> dict[str, list[str]]:
+    """合并「工程全量连通组」与「spec 声明的 nets」。
+
+    两者经常描述**同一组引脚**：工程里没网名的连通组是 ``unnamed#0``，
+    spec 里给它起了名 ``OSC_IN``。若简单地 ``dict.update`` 合并，两份会同时存在，
+    而 ``twoterm._pin_nets`` 用 ``next(...)`` 取**第一个**匹配 —— dict 顺序决定结果，
+    于是 `build_topology(source="OSC_IN")` 会因为引脚被判到 `unnamed#0` 而失败。
+
+    **判据是"共享引脚"而不是"引脚集完全相同"。**
+    电气上一个引脚只属于一个网络，所以两边只要有交集就必然是同一网。
+    早先只比完全同集，遇到"spec 声明的网比图上连通组多出芯片脚"就失效：
+
+    * 图上 ``unnamed#10`` = [R38.2, X4.3]
+    * spec ``OSC_OUT``   = [R38.2, X4.3, U1.6]   ← 多了芯片脚
+
+    两者不同集，于是并存；``_pin_net_map`` 里后写者覆盖，子块内看到的网名仍是
+    ``unnamed#10``，容器就认不出这组接了芯片的 OSC_OUT，把它当成"只接电源"处理。
+
+    规则：**spec 声明的网名优先**，重合的连通组把引脚并入声明名（取并集）；
+    与任何声明网都不相交的连通组原样保留（那是 spec 没提到的、图页上已有的连接）。
+    """
+    out: dict[str, list[str]] = {}
+    for name, pins in (declared or {}).items():
+        out[str(name)] = [str(p) for p in pins]
+
+    def absorb(name: str, extra: list[str]) -> None:
+        have = dict.fromkeys(out[name])
+        for p in extra:
+            have.setdefault(p, None)
+        out[name] = list(have)
+
+    # ① 声明网之间也可能重叠（spec 写得不够干净）：按出现顺序归并，保留先出现的名
+    names = list(out)
+    for i, later in enumerate(names):
+        for earlier in names[:i]:
+            if earlier not in out or later not in out:
+                continue
+            if set(out[earlier]) & set(out[later]):
+                absorb(earlier, out.pop(later))
+
+    # ② 图上的连通组：与哪个声明网共享引脚就并进它，否则原样保留
+    for ident in sorted(groups or {}):
+        norm = [f"{ref}.{num}" for ref, num in groups[ident]]
+        host = next((n for n in out if set(out[n]) & set(norm)), None)
+        if host is not None:
+            absorb(host, norm)
+        else:
+            out.setdefault(ident, norm)
+    return out
+
+
+@register_topology("series_parallel")
+def _layout_series_parallel(ctx: SolveContext) -> Fragment:
+    """由网表推串并联树，然后按**引脚级对齐**摆放。
+
+    为什么必须引脚级对齐：串并联的本体就是"谁的哪个脚接谁的哪个脚"。
+    按包围盒对齐时，R 的 out 脚和 SW 的 in 脚会差几个单位（符号高度不同、
+    本体中心不在引脚中点），中间就得补一小段台阶线，读图时看不出这是同一个节点。
+    按引脚对齐后，串联链是一条直线，并联各支路的上端精确同高。
+
+    拓扑从网表推导（``twoterm.build_topology``），不由 AI 指定——AI 已经在
+    ``nets`` 里声明了谁和谁相连，再让它说一遍"这是串联"既冗余又容易不一致。
+    """
+    from .twoterm import build_topology
+
+    tpl = ctx.tpl
+    by_ref = ctx.by_ref
+    # 网络表来源：工程全量连通组（含无名网络）+ spec 声明的 nets。
+    # 同名/同集必须去重——详见 merge_net_sources 的说明。
+    nets = merge_net_sources(ctx.net_groups or {}, ctx.nets)
+    pin_net = _pin_net_map(nets)
+
+    instances: list[tuple[Slot, int, str]] = []
+    for slot in tpl.placement_order():
+        for idx, ref in enumerate(ctx.grouped.get(slot.name, [])):
+            instances.append((slot, idx, ref))
+    if not instances:
+        # requires_slots=False 的模板（如晶振）不给 slots：按 Slot.role 自动认领。
+        # 用合并后的 pin_net（不是 ctx.pin_net）——无名网络也得看得见，
+        # 否则真实电路里没起名的连接一律认不出来。
+        instances = _auto_assign(tpl, by_ref, pin_net)
+    slot_for: dict[str, Slot] = {ref: slot for slot, _idx, ref in instances}
+
+    comps = [by_ref[ref] for _slot, _idx, ref in instances]
+    if len(comps) < 2:
+        raise TemplateError(
+            f"模板 {tpl.name} 用 series_parallel 布局，至少需要 2 个器件，当前 {len(comps)} 个"
+        )
+    odd = [c.ref for c in comps if len(c.part.pins) != 2]
+    if odd:
+        raise TemplateError(
+            "series_parallel 布局只接受两脚器件（串并联是对两端口网络的定义）；"
+            f"以下器件脚数不为 2：{'、'.join(odd)}"
+        )
+
+    # 模板可以显式指定源/汇；没给就按惯例推断（非 GND 电源网 → GND）。
+    # 两者都失败时再走"信号链端点推断"：晶振这类 Pi 网络组内**没有电源网**，
+    # 而且真实电路的网常常根本没有名字，写死 OSC_IN 之类的网名不可行。
+    term, source, sink_net = build_topology(
+        comps, nets, source=str(tpl.source or ""), sink=str(tpl.sink or "")
+    )
+    if term is None and not tpl.source:
+        inferred = _infer_signal_endpoints(comps, pin_net)
+        if inferred is not None:
+            term, source, sink_net = build_topology(
+                comps, nets, source=inferred[0], sink=inferred[1]
+            )
+    if term is None:
+        hint = ""
+        if not tpl.source:
+            hint = ("；这组器件里既没有可当源端的电源网，也没能推断出信号链端点，"
+                    "请给模板显式指定 source/sink")
+        raise TemplateError(
+            f"模板 {tpl.name}：{'、'.join(c.ref for c in comps)} 这组器件"
+            "无法约成单一的两端串并联网络。请改用 topology=\"slots\"，"
+            "或在 nets 里补齐连接（串并联要求每个器件两端都接网，且整体从源端到汇端连通）"
+            + hint
+        )
+
+    # 每个元件记下它在树里的上下游网：朝向要"入口朝上游、出口朝下游"
+    ends: dict[str, tuple[str, str]] = {}
+
+    def walk(node, entry_net: str) -> None:
+        """按拓扑流向下发入口网，不信任 element 自身记录的 in/out 方向。
+
+        ``build_topology`` 里的 in_net/out_net 取自符号引脚书写顺序，
+        SW1 这类符号 pin2 写在前面，就会被记成 GND→NRST。方向反了以后
+        "把 GND 脚放到 NRST 位置"——器件会整个翻过来叠在一起。
+        """
+        if node.kind == "element":
+            ends[node.ref] = (entry_net, _other_net(node.ref, entry_net, pin_net))
+            return
+        if node.kind == "series":
+            cur = entry_net
+            remaining = list(node.children)
+            cur = entry_net
+            while remaining:
+                # 与 place 用同一套贪心顺序：children 的原始顺序不可信
+                # （element 的 in/out 方向取自符号引脚书写顺序，可能是反的）。
+                idx = next((i for i, ch in enumerate(remaining)
+                            if _node_touches_net(ch, cur)), None)
+                if idx is None:
+                    raise TemplateError(
+                        f"串联链接不上：没有下一级接在 {cur!r}；"
+                        f"剩余 {'、'.join(_node_refs(ch) for ch in remaining)}"
+                    )
+                ch = remaining.pop(idx)
+                walk(ch, cur)
+                cur = (ends.get(ch.ref, ("", ""))[1] if ch.kind == "element"
+                       else _sp_exit(ch, ends))
+            return
+        for ch in node.children:
+            walk(ch, entry_net)
+
+    def _sp_exit(node, ends_map: dict[str, tuple[str, str]]) -> str:
+        if node.kind == "element":
+            return ends_map.get(node.ref, ("", ""))[1]
+        if node.kind == "series":
+            return _sp_exit(node.children[-1], ends_map)
+        return _sp_exit(node.children[0], ends_map)
+
+    walk(term, source)
+    for ref in ends:
+        if not ends[ref][0] or not ends[ref][1]:
+            comp = by_ref[ref]
+            raise TemplateError(
+                f"{comp.ref} 两端没有都接上网（{ends[ref][0] or '?'} → {ends[ref][1] or '?'}），"
+                "无法参与串并联布局"
+            )
+
+    down = (0.0, -1.0) if tpl.axis == "y" else (1.0, 0.0)     # 下游方向
+    up = (0.0, 1.0) if tpl.axis == "y" else (-1.0, 0.0)
+
+    # ---- 1) 朝向：aim 优先，其次入口/出口朝上下游
+    for comp in comps:
+        slot = slot_for[comp.ref]
+        aim = _aim_pins(slot, comp, pin_net)
+        in_net, out_net = ends.get(comp.ref, ("", ""))
+
+        def extra(rot: float, mirror: bool, comp=comp,
+                  in_net=in_net, out_net=out_net) -> float:
+            exits = exit_dirs(comp.part, rot, mirror)
+            bonus = 0.0
+            for num, direction in exits.items():
+                net = pin_net.get((comp.ref, num))
+                if net and net == in_net and in_net != out_net:
+                    bonus += W_FLOW if direction == up else 0.0
+                elif net and net == out_net and in_net != out_net:
+                    bonus += W_FLOW if direction == down else 0.0
+            return bonus
+
+        rot, mirror = _pick_orientation(comp, slot, aim, (0.0, 0.0), {}, pin_net, extra)
+        comp.rotation, comp.mirror = rot, mirror
+        comp.bbox = pin_bbox(comp.part, rot, mirror)
+
+    # ---- 2) 摆放：递归，把每个节点的入口引脚对到给定的锚点
+    def pin_abs(comp, net: str) -> tuple[float, float] | None:
+        offs = rotated_offsets(comp.part, comp.rotation, comp.mirror)
+        for pin in comp.part.pins:
+            if pin_net.get((comp.ref, pin.number)) == net and pin.number in offs:
+                ox, oy = offs[pin.number]
+                return (comp.x + ox, comp.y + oy)
+        return None
+
+    def place_shunt(node, at: tuple[float, float], node_net: str,
+                    side: float, along: tuple[float, float, float, float] | None = None,
+                    ) -> _SpNode:
+        """把分路器件挂到 ``at`` 节点旁：非 GND 脚与节点**同高**并横向错开。
+
+        横向错开而不是同 x：同 x 会和上游器件叠在一起。
+
+        ⚠️ 偏移要**从上游器件的本体边缘算起**，不能从引脚算。
+        引脚到本体边缘有一段内缩（晶振符号是 10 单位），两侧内缩一样时，
+        从引脚偏移会让左右两侧的视觉间隙差出一个内缩量（实测 18 vs 8），
+        看起来一边挨着、一边空着。给了 ``along``（上游本体矩形）就按边缘算，
+        两侧间隙精确相等。
+        """
+        comp = by_ref[node.ref]
+        own_in, own_out = ends[comp.ref]
+        offs = rotated_offsets(comp.part, comp.rotation, comp.mirror)
+        # 该器件接在节点上的那个脚（非 GND 侧）
+        attach_pin = next((offs[p.number] for p in comp.part.pins
+                           if p.number in offs
+                           and pin_net.get((comp.ref, p.number)) == node_net), None)
+        if attach_pin is None:
+            raise TemplateError(
+                f"{comp.ref} 上没有网络 {node_net!r} 的引脚，无法挂到该节点"
+            )
+        half_x = (comp.bbox[2] - comp.bbox[0]) / 2.0
+        half_y = (comp.bbox[3] - comp.bbox[1]) / 2.0
+        cx, cy = at
+        # 挂点在上游本体的哪一侧，就往外挂哪一侧。
+        # 依赖这个判断而不是"左右交替"：Pi 网络里 C1 接入口脚（本体左侧）、
+        # C2 接出口脚（本体右侧），交替会把两颗电容叠到同一侧。
+        if along is not None:
+            if tpl.axis == "y":
+                side = -1.0 if at[0] < (along[0] + along[2]) / 2.0 else 1.0
+            else:
+                side = -1.0 if at[1] < (along[1] + along[3]) / 2.0 else 1.0
+        if tpl.axis == "y":
+            if along is not None:
+                edge = along[2] if side > 0 else along[0]
+                cx = edge + side * (tpl.branch_gap + half_x)
+            else:
+                cx = at[0] + side * tpl.branch_gap
+        else:
+            if along is not None:
+                edge = along[3] if side > 0 else along[1]
+                cy = edge + side * (tpl.branch_gap + half_y)
+            else:
+                cy = at[1] + side * tpl.branch_gap
+        comp.x = cx - attach_pin[0]
+        comp.y = cy - attach_pin[1]
+        box = abs_rect(comp.bbox, comp.x, comp.y)
+        out = next(((comp.x + ox, comp.y + oy)
+                    for p in comp.part.pins
+                    for ox, oy in [offs.get(p.number, (None, None))]
+                    if ox is not None and pin_net.get((comp.ref, p.number)) == own_out),
+                   at)
+        return _SpNode(box, at, out, own_out)
+
+    def place(node, anchor: tuple[float, float], entry_net: str) -> _SpNode:
+        if node.kind == "element":
+            comp = by_ref[node.ref]
+            own_in, own_out = ends[comp.ref]
+            offs = rotated_offsets(comp.part, comp.rotation, comp.mirror)
+            entry = next((offs[p.number] for p in comp.part.pins
+                          if p.number in offs and pin_net.get((comp.ref, p.number)) == entry_net),
+                         None)
+            if entry is None:
+                raise TemplateError(
+                    f"{comp.ref} 上没有网络 {entry_net!r} 的引脚，无法作为串联入口"
+                )
+            comp.x = anchor[0] - entry[0]
+            comp.y = anchor[1] - entry[1]
+            box = abs_rect(comp.bbox, comp.x, comp.y)
+            out = next(((comp.x + ox, comp.y + oy)
+                        for p in comp.part.pins
+                        for ox, oy in [offs.get(p.number, (None, None))]
+                        if ox is not None and pin_net.get((comp.ref, p.number)) == own_out),
+                       anchor)
+            return _SpNode(box, anchor, out, own_out, head_box=box)
+
+        if node.kind == "series":
+            cur = anchor
+            cur_net = entry_net
+            boxes = []
+            last: _SpNode | None = None
+            # 分路器件的挂点：**当前节点的真实坐标**，不是推进后的入口。
+            # cur 已经按 pin_gap 让出一段距离给下一级，直接拿它当挂点会让
+            # 分路件的引脚比节点低一整个 pin_gap——正是要修的高低不齐。
+            node_xy = anchor
+            remaining = list(node.children)
+            shunt_side = 1.0
+            while remaining:
+                # **不能信 children 的顺序**：build_topology 的 _normalize 只看
+                # element 自带的 in/out，而那个方向取自符号引脚书写顺序，
+                # 可能是反的（复位电路的 SW1 就踩过）。这里按"谁的端点接着
+                # cur_net"贪心挑，顺序错了也能自己找回来。
+                idx = next((i for i, ch in enumerate(remaining)
+                            if _node_touches_net(ch, cur_net)), None)
+                if idx is None:
+                    raise TemplateError(
+                        f"串联链接不上：找不连接到网络 {cur_net!r} 的下一级；"
+                        f"剩余 {'、'.join(_node_refs(ch) for ch in remaining)}"
+                    )
+                child = remaining.pop(idx)
+
+                if tpl.shunt_attach and _is_shunt_node(child, sink_net):
+                    # 分路器件挂到**当前节点**旁，不推进主轴。
+                    # Pi 网络的 C2 就属于这种：它挂在出口节点 OSC_OUT 上，
+                    # 不是"串联链的下一级"。按串联堆下去会让 C2.1 比 Y.2 低一整个
+                    # pin_gap，两个接口点高低不齐，接芯片时导线要连拐三个弯。
+                    sub = place_shunt(child, node_xy, cur_net, shunt_side,
+                                      last.along if last is not None else None)
+                    boxes.append(sub.bbox)
+                    shunt_side = -shunt_side
+                    continue
+
+                sub = place(child, cur, cur_net)
+                boxes.append(sub.bbox)
+                last = sub
+                node_xy = sub.out_xy
+                cur_net = sub.exit_net
+                if tpl.axis == "y":
+                    cur = (sub.out_xy[0], sub.out_xy[1] - tpl.pin_gap)
+                else:
+                    cur = (sub.out_xy[0] + tpl.pin_gap, sub.out_xy[1])
+            assert last is not None
+            return _SpNode(_merge(boxes), anchor, cur, cur_net,
+                           head_box=(last.head_box or boxes[0]))
+
+        # parallel：各支路入端必须在**同一条线上**（共同节点）
+        #
+        # 分路子节点（一端接 GND）不能一概按普通支路横向排开：
+        #   * Pi 网络的 C1 挂在入口节点、C2 挂在出口节点，它俩要贴在**主干本体**
+        #     左右两侧对称（按普通排法会一个贴上游、一个贴晶振，间隙差一个内缩量）；
+        #   * 复位电路是 parallel(C, SW) —— 两条支路**都是**分路件，没有主干，
+        #     这时仍按普通支路排开（沿垂直轴并排）。
+        shunt_children = [ch for ch in node.children
+                          if tpl.shunt_attach and _is_shunt_node(ch, sink_net)]
+        trunk_children = [ch for ch in node.children if ch not in shunt_children]
+        if not trunk_children:
+            # 没有主干：退回普通排开
+            shunt_children, trunk_children = [], list(node.children)
+
+        boxes = []
+        cursor = anchor[0] if tpl.axis == "y" else anchor[1]
+        first: _SpNode | None = None
+        for child in trunk_children:
+            pos = (cursor, anchor[1]) if tpl.axis == "y" else (anchor[0], cursor)
+            sub = place(child, pos, entry_net)
+            boxes.append(sub.bbox)
+            if first is None:
+                first = sub
+            if tpl.axis == "y":
+                cursor = max(cursor, sub.bbox[2]) + tpl.branch_gap
+            else:
+                cursor = min(cursor, sub.bbox[1]) - tpl.branch_gap
+
+        if shunt_children:
+            base = first.along if first is not None else None
+            if base is not None:
+                center_x = (base[0] + base[2]) / 2.0
+                for child in shunt_children:
+                    # 挂点取该子节点接的那个网络在主干上的引脚位置；
+                    # 取不到就用主干中心（左右各一半）。
+                    at = anchor
+                    side = 1.0
+                    if tpl.axis == "y":
+                        side = -1.0 if at[0] < center_x else 1.0
+                    sub = place_shunt(child, at, entry_net, side, base)
+                    boxes.append(sub.bbox)
+                    if first is None:
+                        first = sub
+
+        assert first is not None
+        # 并联块的出口是各支路汇合的下游节点，取第一条支路的出口作为代表
+        return _SpNode(_merge(boxes), anchor, first.out_xy, first.exit_net,
+                       head_box=first.along)
+
+    root = place(term, (0.0, 0.0), source)
+
+    # 平移到组内局部原点附近，交给组间拼装统一搬
+    dx, dy = -root.bbox[0], -root.bbox[1]
+    for comp in comps:
+        comp.x += dx
+        comp.y += dy
+
+    entries: list[dict[str, Any]] = []
+    for slot, idx, ref in instances:
+        comp = by_ref[ref]
+        entries.append({
+            "slot": slot.name, "index": idx, "ref": ref,
+            "x": round(comp.x, 2), "y": round(comp.y, 2),
+            "rotation": comp.rotation, "mirror": comp.mirror,
+        })
+    return _finalize(comps, entries, instances, pin_net)
+
+
+def _node_refs(node) -> str:
+    """节点里包含的位号，用于报错信息。"""
+    if node.kind == "element":
+        return node.ref
+    return "/".join(_node_refs(ch) for ch in node.children)
+
+
+def _node_touches_net(node, net: str) -> bool:
+    """该子树里是否有器件接在 ``net`` 上。
+
+    用 element 自带的 ``in_net`` / ``out_net``（``build_topology`` 填的）判断：
+    **方向**不可信，但**两端网名**是准的，足以用来排串联顺序。
+    判断放宽到"子树里任意一处接上 net"就够——串联链接下去时，
+    外层只需要挑对"下一级是哪个子树"，子树内部会用同样的规则继续拆。
+    """
+    if not net:
+        return False
+    if node.kind == "element":
+        return net in (node.in_net, node.out_net)
+    return any(_node_touches_net(ch, net) for ch in node.children)
+
+
+def _is_shunt_node(node, sink_net: str) -> bool:
+    """该节点是不是「挂到地」的分路器件。
+
+    判据：单个 element，且它有一端接在汇端（GND）上。
+    """
+    if node.kind != "element":
+        return False
+    return sink_net in (node.in_net, node.out_net)
+
+
+def _other_net(ref: str, net: str, pin_net: dict[tuple[str, str], str]) -> str:
+    """两脚件上「另一个脚」的网络。"""
+    others = {n for (r, _p), n in pin_net.items() if r == ref and n != net}
+    return next(iter(others)) if len(others) == 1 else ""
+
+
+# ---------------------------------------------------------------------------
+# 四臂桥（惠斯通 / 整流桥）
+# ---------------------------------------------------------------------------
+
+@dataclass
+class BridgeShape:
+    """四臂桥的拓扑角色，全部从网表推出。
+
+    ``mid_a`` / ``mid_b`` 是两个中点（各连 3 个脚：两臂 + 横臂）；
+    ``rail_up`` / ``rail_down`` 是上下两条供电轨（各连 2 个脚）。
+    四个臂按「挂哪个中点 + 接哪条轨」分成 arm_a_up / arm_b_up / arm_a_down / arm_b_down。
+    """
+
+    mid_a: str
+    mid_b: str
+    rail_up: str
+    rail_down: str
+    cross: str
+    arm_a_up: str
+    arm_b_up: str
+    arm_a_down: str
+    arm_b_down: str
+
+    def arms(self) -> list[str]:
+        return [self.arm_a_up, self.arm_b_up, self.arm_a_down, self.arm_b_down]
+
+
+def _net_of_pin(pin_net: dict[tuple[str, str], str], ref: str, num: str,
+                groups: dict[str, list[tuple[str, str]]] | None) -> str:
+    """引脚所属网络的**标识**。
+
+    不能只认网名：图页上大量连通关系没有网名（新画的电路、复制过来的电路）。
+    四臂桥的中点在真实工程里往往就是无名网络，要求必须先手工命名才能自动布局，
+    是把工具的约束推给用户。所以无名组用 ``unnamed#k`` 这种合成标识代替，
+    电气语义（谁和谁连在一起）才是识别的依据。
+    """
+    net = pin_net.get((ref, num)) or ""
+    if net:
+        return net
+    if groups:
+        for ident, pins in groups.items():
+            if (ref, num) in pins:
+                return ident
+    return ""
+
+def _detect_bridge(comps: list[Any],
+                   pin_net: dict[tuple[str, str], str],
+                   groups: dict[str, list[tuple[str, str]]] | None = None) -> BridgeShape:
+    """从网表识别四臂桥，识别不了就明确报错说明缺什么。
+
+    为什么必须单独识别：四臂桥是**不可串并联约简**的经典结构
+    （两个基本环共享同一根横臂）。``twoterm.build_topology`` 对整流桥
+    直接返回 None，对 H 桥虽然能约简但会画成两列、丢掉"中点交叉"这个惯例。
+    所以判断依据不是"代数能否约简"，而是"这块电路属于哪种惯例画法"。
+
+    ``groups`` 提供无名网络的引脚分组（``solve(ir).unnamed`` 整理成的
+    ``ident -> [REF.PIN]``），让没有网名的电路也能被识别。
+    """
+    refs = sorted(c.ref for c in comps)
+    if len(refs) != 5:
+        raise TemplateError(
+            f"四臂桥需要 5 个器件（4 个臂 + 1 个横臂），当前 {len(refs)} 个：{'、'.join(refs)}"
+        )
+    odd = [c.ref for c in comps if len(c.part.pins) != 2]
+    if odd:
+        raise TemplateError(
+            f"四臂桥的每个器件都必须是两脚件；以下器件脚数不为 2：{'、'.join(odd)}"
+        )
+
+    ends: dict[str, tuple[str, str]] = {}
+    net_pins: dict[str, list[tuple[str, str]]] = {}
+    for comp in comps:
+        nets = []
+        for pin in comp.part.pins:
+            net = _net_of_pin(pin_net, comp.ref, pin.number, groups)
+            if not net:
+                raise TemplateError(
+                    f"{comp.ref}.{pin.number} 没有接网络；四臂桥要求每个脚都接入网表"
+                )
+            nets.append(net)
+            net_pins.setdefault(net, []).append((comp.ref, pin.number))
+        if nets[0] == nets[1]:
+            raise TemplateError(f"{comp.ref} 的两个脚被短接在同一个网上（{nets[0]}）")
+        ends[comp.ref] = (nets[0], nets[1])
+
+    mids = sorted(n for n, ps in net_pins.items() if len(ps) == 3)
+    if len(mids) != 2:
+        detail = "、".join(f"{n}({len(net_pins[n])}脚)" for n in sorted(net_pins))
+        raise TemplateError(
+            "四臂桥要求恰好 2 个中点网络（各连 3 个脚：两个臂 + 横臂），"
+            f"当前识别到 {len(mids)} 个。各网络脚数：{detail}"
+        )
+    mid_a, mid_b = mids
+
+    cross = [r for r, (x, y) in ends.items() if {x, y} == {mid_a, mid_b}]
+    if len(cross) != 1:
+        raise TemplateError(
+            f"四臂桥要求恰好 1 个横臂跨接两个中点 {mid_a}/{mid_b}，当前 {len(cross)} 个"
+        )
+    cross_ref = cross[0]
+
+    rails = sorted(n for n, ps in net_pins.items() if len(ps) == 2 and n not in (mid_a, mid_b))
+    if len(rails) != 2:
+        raise TemplateError(
+            "四臂桥要求恰好 2 条供电轨（各连 2 个臂的另一个脚），"
+            f"当前识别到 {len(rails)} 个：{'、'.join(rails) or '无'}"
+        )
+
+    def arm_on(mid: str, rail: str) -> str | None:
+        for ref, pair in ends.items():
+            if ref == cross_ref:
+                continue
+            if mid in pair and rail in pair:
+                return ref
+        return None
+
+    def pick_up_rail() -> tuple[str, str]:
+        """哪条轨朝上：优先非 GND 的电源网，其次按名字排序取稳定的一个。"""
+        ordered = sorted(rails, key=lambda n: (0 if _role_of(n) == "power" else
+                                              1 if _role_of(n) != "gnd" else 2, n))
+        return ordered[0], ordered[1]
+
+    rail_up, rail_down = pick_up_rail()
+
+    found = {}
+    for side, mid in (("a", mid_a), ("b", mid_b)):
+        up = arm_on(mid, rail_up)
+        down = arm_on(mid, rail_down)
+        if up is None or down is None:
+            raise TemplateError(
+                f"中点 {mid} 没有同时连到上轨 {rail_up} 和下轨 {rail_down}，四臂桥识别失败"
+            )
+        found[side] = (up, down)
+
+    return BridgeShape(
+        mid_a=mid_a, mid_b=mid_b, rail_up=rail_up, rail_down=rail_down,
+        cross=cross_ref,
+        arm_a_up=found["a"][0], arm_b_up=found["b"][0],
+        arm_a_down=found["a"][1], arm_b_down=found["b"][1],
+    )
+
+
+def _pin_dir_of_net(comp, rot: float, mirror: bool, net: str,
+                    pin_net: dict[tuple[str, str], str]) -> tuple[float, float] | None:
+    """该器件在给定朝向下，接 ``net`` 那个脚的出线方向。"""
+    exits = exit_dirs(comp.part, rot, mirror)
+    for pin in comp.part.pins:
+        if pin_net.get((comp.ref, pin.number)) == net:
+            return exits.get(pin.number)
+    return None
+
+
+def _orient_toward(comp, net: str, want: tuple[float, float],
+                   pin_net: dict[tuple[str, str], str],
+                   rots: tuple[float, ...] = (0.0, 90.0, 180.0, 270.0)) -> tuple[float, bool]:
+    """挑一个朝向，让接 ``net`` 的脚朝 ``want`` 方向出线。
+
+    引脚朝哪边是**几何事实**（见 `geom.exit_dirs`），不是偏好。
+    桥式的可读性全靠"中点那侧朝内、供电轨那侧朝外"，方向错了线就得绕。
+    """
+    best: tuple[tuple[int, int, float], float, bool] | None = None
+    for rot in rots:
+        for mirror in (False, True):
+            got = _pin_dir_of_net(comp, rot, mirror, net, pin_net)
+            if got is None:
+                continue
+            key = (0 if got == want else 1, 0 if not mirror else 1, rot)
+            if best is None or key < best[0]:
+                best = (key, rot, mirror)
+    if best is None:
+        raise TemplateError(f"{comp.ref} 上找不到接 {net} 的引脚，无法定朝向")
+    if best[0][0] != 0:
+        raise TemplateError(
+            f"{comp.ref} 没有能朝 {want} 出线的朝向；该符号的引脚方向可能不支持四臂桥画法"
+        )
+    _key, rot, mirror = best
+    return rot, mirror
+
+
+def _pin_abs_of_net(comp, net: str, pin_net: dict[tuple[str, str], str]
+                    ) -> tuple[float, float]:
+    offs = rotated_offsets(comp.part, comp.rotation, comp.mirror)
+    for pin in comp.part.pins:
+        if pin_net.get((comp.ref, pin.number)) == net and pin.number in offs:
+            ox, oy = offs[pin.number]
+            return (comp.x + ox, comp.y + oy)
+    raise TemplateError(f"{comp.ref} 上没有接 {net} 的引脚")
+
+
+def _pin_span(comp, rot: float, mirror: bool) -> tuple[float, float]:
+    """两脚件在两个轴上的引脚间距。"""
+    offs = list(rotated_offsets(comp.part, rot, mirror).values())
+    if len(offs) != 2:
+        return (0.0, 0.0)
+    (ax, ay), (bx, by) = offs
+    return (abs(bx - ax), abs(by - ay))
+
+
+@register_topology("bridge_4arm")
+def _layout_bridge_4arm(ctx: SolveContext) -> Fragment:
+    """四臂桥：两个中点左/右，两条轨上/下，横臂水平跨接中点。
+
+    画成矩形（教科书惯例）：
+
+    ::
+
+        rail_up ┌───┬───────┬───┐
+                │  arm_a_up  arm_b_up
+                ├─ mid_a ── mid_b ─┤      ← cross 横臂
+                │  arm_a_dn  arm_b_dn
+        rail_dn └───┴───────┴───┘
+
+    关键几何：
+    * **横臂的引脚间距决定两列间距**——这样横臂两端正好落在两个中点上，
+      不用额外的短接线；
+    * 上下臂的中点脚**必须与横臂同高**（精确共线），否则中点节点出现台阶线；
+    * 上下臂与横臂之间留 ``mid_offset`` 的竖直空间，避免本体相碰。
+    """
+    tpl = ctx.tpl
+    by_ref = ctx.by_ref
+
+    # 把「无名网络分组」并进有效引脚-网络映射，让下游所有按网络找引脚的
+    # 辅助函数（朝向、引脚坐标）无需各自再判一次有没有网名。
+    pin_net = dict(ctx.pin_net)
+    for ident, pins in (ctx.net_groups or {}).items():
+        for ref, num in pins:
+            pin_net.setdefault((ref, num), ident)
+
+    comps = [by_ref[r] for r in sorted(by_ref)]
+    shape = _detect_bridge(comps, pin_net)
+    cross_comp = by_ref[shape.cross]
+
+    # ---- 1) 朝向：横臂水平，四臂竖直且中点脚朝内
+    cross_rot, cross_mirror = _orient_toward(cross_comp, shape.mid_a, (-1.0, 0.0), pin_net)
+    cross_span_x, _ = _pin_span(cross_comp, cross_rot, cross_mirror)
+
+    up_dir, down_dir = (0.0, 1.0), (0.0, -1.0)
+    orients: dict[str, tuple[float, bool]] = {shape.cross: (cross_rot, cross_mirror)}
+    for ref in shape.arms():
+        comp = by_ref[ref]
+        is_up = ref in (shape.arm_a_up, shape.arm_b_up)
+        mid = shape.mid_a if ref in (shape.arm_a_up, shape.arm_a_down) else shape.mid_b
+        # 上臂：中点脚朝下（朝中点）；下臂：中点脚朝上
+        want = down_dir if is_up else up_dir
+        orients[ref] = _orient_toward(comp, mid, want, pin_net)
+
+    for ref, (rot, mirror) in orients.items():
+        comp = by_ref[ref]
+        comp.rotation, comp.mirror = rot, mirror
+        comp.bbox = pin_bbox(comp.part, rot, mirror)
+
+    # ---- 2) 列间距：默认**等于横臂的引脚间距**，这样横臂两端正好落在两个中点上，
+    #      零短接线、引脚精确共线。column_gap 只能把它撑更宽（代价是横臂两端
+    #      要补水平短接），不能压得比横臂还窄——那会让横臂伸进臂的本体里。
+    col_gap = max(cross_span_x, tpl.column_gap)
+    x_left, x_right = -col_gap / 2.0, col_gap / 2.0
+
+    # ---- 3) 以「横臂中心在原点、中点连线 y=0」为基准摆位
+    mid_offset = tpl.mid_offset
+    _set_center(cross_comp, 0.0, 0.0)
+
+    for ref, mid, is_up in (
+        (shape.arm_a_up, shape.mid_a, True),
+        (shape.arm_b_up, shape.mid_b, True),
+        (shape.arm_a_down, shape.mid_a, False),
+        (shape.arm_b_down, shape.mid_b, False),
+    ):
+        comp = by_ref[ref]
+        col_x = x_left if mid == shape.mid_a else x_right
+        target_y = mid_offset if is_up else -mid_offset
+        offs = rotated_offsets(comp.part, comp.rotation, comp.mirror)
+        mid_pin = next(offs[p.number] for p in comp.part.pins
+                       if pin_net.get((comp.ref, p.number)) == mid and p.number in offs)
+        comp.x = col_x - mid_pin[0]
+        comp.y = target_y - mid_pin[1]
+
+    # ---- 4) 平移到局部原点附近，交给组间拼装
+    xs = [c.x + c.bbox[0] for c in comps] + [c.x for c in comps]
+    ys = [c.y + c.bbox[1] for c in comps] + [c.y for c in comps]
+    dx, dy = -min(xs), -min(ys)
+    for comp in comps:
+        comp.x += dx
+        comp.y += dy
+
+    role_of = {
+        shape.cross: "cross",
+        shape.arm_a_up: "arm_a_up", shape.arm_b_up: "arm_b_up",
+        shape.arm_a_down: "arm_a_down", shape.arm_b_down: "arm_b_down",
+    }
+    entries = [{
+        "slot": role_of[c.ref], "index": 0, "ref": c.ref,
+        "x": round(c.x, 2), "y": round(c.y, 2),
+        "rotation": c.rotation, "mirror": c.mirror,
+    } for c in comps]
+    instances = [(None, 0, c.ref) for c in comps]
+    return _finalize(comps, entries, instances, pin_net)
+
+
+def _merge(boxes: list[tuple[float, float, float, float]]) -> tuple[float, float, float, float]:
+    xs0 = [b[0] for b in boxes]
+    ys0 = [b[1] for b in boxes]
+    xs1 = [b[2] for b in boxes]
+    ys1 = [b[3] for b in boxes]
+    return (min(xs0), min(ys0), max(xs1), max(ys1))
+
+
+# ---------------------------------------------------------------------------
+# 芯片容器：芯片居中，外围子块按信号脚所在侧自动分配
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _ChildSlot:
+    """容器里一个子块的放置决策。"""
+
+    plan: Any                       # GroupPlan
+    side: str                       # left / right / above / below / keep
+    must_close: bool = False        # 是否"必须贴近"，占内圈
+    ring: int = 1
+    target: float | None = None     # 主接口脚对齐的坐标（left/right 用 y，above/below 用 x）
+    priority: int = 50              # 抢占顺序：大的先挑位置
+
+
+def _chip_facing_pins(plan, chip_pin_net: dict[str, str],
+                      chip_pins: dict[str, tuple[float, float]]
+                      ) -> list[tuple[str, float, float]]:
+    """子块里**接到芯片**的信号脚：[(net, 芯片脚 x, 芯片脚 y)]。
+
+    只看信号网。电源/GND 靠全局旗标并网，所有组都共享 —— 拿它判断"该放哪侧"
+    会得出每组都在所有侧的荒谬结论。
+    """
+    out: list[tuple[str, float, float]] = []
+    for net, pins in plan.ports.items():
+        if _role_of(net) != "signal":
+            continue
+        for num, (cx, cy) in chip_pins.items():
+            if chip_pin_net.get(num) == net:
+                out.append((net, cx, cy))
+    return out
+
+
+#: 容器子块优先级默认值（按模板/角色推断）。数字越大越先挑位置。
+CHILD_PRIORITY = {
+    "crystal_2pin": 95,
+    "osc_4pin_passive": 95,
+    "osc_4pin_active": 95,
+    "reset_block": 90,
+    "ldo_3pin": 85,
+    "decoupling_row": 80,
+    "decoupling_fanout": 80,
+    "led_branch": 50,
+    "bridge_4arm": 40,
+}
+HEADER_PRIORITY = 30
+
+
+def _child_priority(plan, explicit: int | None = None,
+                    has_signal: bool | None = None) -> int:
+    """子块的抢占优先级。
+
+    组成：
+
+    * 显式 ``priority`` 最高，直接返回；
+    * 模板基础分（晶振/振荡器 95、复位 90、去耦 80、LED 50、电桥 40…）；
+    * **接芯片信号 +30**：接了信号说明组和芯片有实际连线，理应优先占内圈；
+      只接电源的组（LED、电桥）不该把它们挤走；
+    * 完全悬空的组（无信号也无电源连接）压到最低 10，最后才挑位置。
+    """
+    if explicit is not None:
+        return int(explicit)
+    tpl_name = str(getattr(plan, "template", "") or "")
+    base = (HEADER_PRIORITY if tpl_name.startswith("header")
+            else CHILD_PRIORITY.get(tpl_name, 60))
+    if has_signal is None:
+        return base
+    if has_signal:
+        return base + 30
+    # 没有任何信号脚：看它有没有接电源（接电源 = 正常功能组，悬空 = 未使用）
+    nets = set(plan.ports) if hasattr(plan, "ports") else set()
+    live = any(_role_of(n) in ("power", "gnd") for n in nets)
+    return base if live else 10
+
+
+def _classify_child(plan, chip_pin_net: dict[str, str],
+                    chip_pins: dict[str, tuple[float, float]],
+                    power_place: str,
+                    priority: int | None = None) -> _ChildSlot:
+    """决定子块放哪一侧、要不要占内圈。"""
+    hits = _chip_facing_pins(plan, chip_pin_net, chip_pins)
+
+    prio = _child_priority(plan, priority, bool(hits))
+
+    # 1) 用户**显式**写的 side/place 优先。
+    #    只看 place_explicit：模板的 default_place（如 bridge_4arm 的 below）
+    #    是兜底值，不代表设计意图 —— 拿它当"指定放下方"会把电桥硬拽到芯片下面。
+    if getattr(plan, "place_explicit", False):
+        want = str(plan.place or "").strip()
+        if want in ("left", "right", "above", "below"):
+            return _ChildSlot(plan, want, must_close=bool(hits), priority=prio)
+        if want in ("keep", "center"):
+            return _ChildSlot(plan, "keep", priority=prio)
+
+    # 2) 有信号脚接芯片 → 按那些脚所在的侧（芯片左右分列，用 x 判断）
+    if hits:
+        left = sum(1 for _n, cx, _y in hits if cx < 0)
+        side = "left" if left * 2 >= len(hits) else "right"
+        # 排针是接口器件，可以放外圈；晶振/复位这类必须贴芯片
+        must = not str(plan.template).startswith("header")
+        return _ChildSlot(plan, side, must_close=must, priority=prio)
+
+    # 3) 只接电源/GND，或完全悬空
+    if power_place in ("left", "right", "above", "below"):
+        return _ChildSlot(plan, power_place, priority=prio)
+    return _ChildSlot(plan, "keep", priority=prio)
+
+
+def _is_explicit_place(slot: "_ChildSlot") -> bool:
+    """该子块的方位是用户显式指定的吗（而不是自动判定或模板默认值）。
+
+    显式方位代表设计意图，抢占顺序要排在前面，不能被别的子块挤走。
+    """
+    return bool(getattr(slot.plan, "place_explicit", False))
+
+
+def _pins_facing(plan) -> tuple[float, float]:
+    """子块引脚的**主导朝向**（各引脚出线方向的合成）。
+
+    用来判断"这个子块是不是把引脚对着芯片"。取多数方向而不是第一个，
+    免得被个别反向引脚带偏。
+    """
+    tally: dict[tuple[float, float], int] = {}
+    for comp in plan.comps:
+        dirs = exit_dirs(comp.part, comp.rotation, comp.mirror)
+        for d in dirs.values():
+            key = (round(d[0], 0), round(d[1], 0))
+            tally[key] = tally.get(key, 0) + 1
+    if not tally:
+        return (0.0, 0.0)
+    # 同分时按方向字典序取，保证确定性
+    return max(sorted(tally), key=lambda k: tally[k])
+
+
+def _rot_about(px: float, py: float, cx: float, cy: float, k: int) -> tuple[float, float]:
+    """把点绕 (cx,cy) 逆时针转 k×90°。"""
+    dx, dy = px - cx, py - cy
+    for _ in range(k % 4):
+        dx, dy = -dy, dx
+    return cx + dx, cy + dy
+
+
+def _toward_chip(side: str, x: float, y: float) -> float:
+    """点在「朝向芯片」方向上的投影：越大说明越靠近芯片那一侧。"""
+    return {"left": x, "right": -x, "below": y, "above": -y}.get(side, 0.0)
+
+
+def _best_child_rotation(plan, side: str, chip_nets: set[str]) -> int:
+    """挑一个让「接芯片的那些脚」最贴近芯片侧的旋转量（k×90°）。
+
+    为什么需要它：子块的朝向是模板按**自身结构**定的，容器把它放到哪一侧是
+    另一件事。晶振组就是这样——模板让晶振居中、两颗电容分列两侧；整体转 90°
+    还是 270° 都能"竖起来"，但只有一个方向能让**晶振本体**贴着芯片、
+    电容排在它外面。选错了就成了"电容夹在晶振和芯片中间"，走线全被挡住。
+
+    判据不写死角度，而是直接量：把接芯片的脚的坐标按每种旋转算一遍，
+    取「在朝向芯片方向上投影之和」最大的那个。坐标用解析旋转，不动真对象。
+    """
+    pts: list[tuple[float, float]] = []
+    for net, pins in (plan.ports or {}).items():
+        if net in chip_nets:
+            pts.extend(pins)
+    if not pts:
+        return 0
+    cx, cy = plan.center
+    best_k, best_score = 0, None
+    for k in range(4):
+        score = sum(_toward_chip(side, *_rot_about(px, py, cx, cy, k))
+                    for px, py in pts)
+        if best_score is None or score > best_score + 1e-6:
+            best_score, best_k = score, k
+    return best_k
+
+
+def _orient_child(plan, side: str, chip_nets: set[str] | None = None) -> None:
+    """让子块的**引脚/主体朝向芯片**。
+
+    分两种情况：
+
+    1. **接了芯片信号的子块**（晶振、复位…）：按 ``_best_child_rotation`` 选一个
+       让接口脚最贴着芯片的朝向。这不是"锦上添花"，而是决定晶振本体在内侧
+       还是外侧的关键。
+    2. **没有信号锚点的排针**：模板把引脚做在某一侧，容器挪到别的侧之后引脚
+       可能背对芯片，此时整体转 180°。
+
+    其它只接电源/GND 的子块（去耦行等）**一律不动**：它们的引脚朝向是模板
+    精心设计的（电源朝上、GND 朝下），整体转 180° 会把它们转坏。
+    """
+    if not plan.comps:
+        return
+    # 排针永远只有"翻 180°"这一种纠正：它是单排引脚的长条，转 90° 会变成横躺，
+    # 与"竖在芯片一侧"的基本形态冲突。它接了信号也不该走下面的锚点定向。
+    if str(plan.template).startswith("header"):
+        want = {"left": (1.0, 0.0), "right": (-1.0, 0.0),
+                "below": (0.0, 1.0), "above": (0.0, -1.0)}.get(side)
+        if want is None:
+            return
+        cur = _pins_facing(plan)
+        if abs(cur[0]) < 0.5 and abs(cur[1]) < 0.5:
+            return
+        if cur[0] * want[0] + cur[1] * want[1] < -0.5:
+            plan.fragment.rotate(180.0)
+        return
+    if chip_nets:
+        k = _best_child_rotation(plan, side, chip_nets)
+        if k:
+            plan.fragment.rotate(90.0 * k)
+        return
+    # 其余（去耦行等）一律不动：引脚朝向是模板精心设计的
+    # （电源朝上、GND 朝下），整体旋转会把它们转坏。
+
+
+def _fit_along(start: float, span: float, lo: float, hi: float,
+               placed: list[tuple[float, float, float, float]],
+               make_rect, clear: float) -> float | None:
+    """在 [lo, hi] 里给跨度 span 找最近的空位，返回起点坐标。"""
+    if span > hi - lo:
+        return None
+    ideal = min(max(start, lo), hi - span)
+    for shift in (0, 10, -10, 20, -20, 30, -30, 45, -45, 60, -60,
+                  80, -80, 100, -100, 130, -130, 170, -170):
+        cand = ideal + shift
+        if cand < lo or cand + span > hi:
+            continue
+        # ⚠️ 必须用 _has_clearance（外扩后判相交），不能用 _overlaps(..., tol=clear)：
+        # tol 的语义是**允许真实重叠 clear 单位**，写反了会让子块互相压 16 个单位。
+        if _has_clearance(make_rect(cand), placed, clear):
+            return cand
+    return None
+
+
+@register_topology("chip_container")
+def _layout_chip_container(ctx: SolveContext) -> Fragment:
+    """芯片容器：芯片居中，外围子块按**信号脚所在的侧**自动分配。
+
+    规则（优先级从高到低）：
+
+    1. 子块显式给了 ``place`` / ``side`` → 照办；
+    2. 子块有**信号脚**接到芯片 → 放到那些引脚所在的侧。
+       非排针类判为「必须贴近」，优先占内圈；排针类是接口器件，可以外圈；
+    3. 只接电源/GND 或完全悬空 → 按模板的 ``power_place``
+       （``below`` = 芯片下方，``keep`` = 保持原位留给人工）。
+
+    容器**只平移子块，不重排组内**：晶振的 C/Y/C2 相对关系仍由它自己的 solver
+    决定。这正是 Fragment 契约的用途——容器拿到的是一块已排好、带锚点的刚体。
+
+    主接口脚尽量与芯片脚同高（左/右）或同列（上/下）；对不齐时沿列滑动避让，
+    仍放不下就报 warning，**不静默重叠**。
+    """
+    tpl = ctx.tpl
+    region = ctx.region
+    if region is None:
+        raise TemplateError("chip_container 需要 region")
+    by_ref = ctx.by_ref
+    nets = merge_net_sources(ctx.net_groups or {}, ctx.nets)
+    pin_net = _pin_net_map(nets)
+
+    # ---- 芯片：slots 里第一个有成员的槽
+    chip_name = ""
+    for slot in tpl.slots:
+        refs = ctx.grouped.get(slot.name) or []
+        if refs:
+            chip_name = refs[0]
+            break
+    if not chip_name and by_ref:
+        chip_name = max(by_ref, key=lambda r: (len(by_ref[r].part.pins), r))
+    if not chip_name:
+        raise TemplateError("chip_container 找不到芯片：请给 slots 指定，或提供至少一个器件")
+    chip = by_ref[chip_name]
+
+    chip_rot = tpl.slots[0].rot[0] if tpl.slots and tpl.slots[0].rot else chip.rotation
+    chip.rotation, chip.mirror = chip_rot, False
+    chip.bbox = pin_bbox(chip.part, chip.rotation, chip.mirror)
+    _set_center(chip, 0.0, 0.0)
+
+    chip_offs = rotated_offsets(chip.part, chip.rotation, chip.mirror)
+    chip_pins = {n: (chip.x + ox, chip.y + oy) for n, (ox, oy) in chip_offs.items()}
+    chip_pin_net = {n: pin_net.get((chip.ref, n), "") for n in chip_offs}
+
+    # ---- 递归规划子块（复用同一套模板解析）
+    if ctx.plan_child is None:
+        raise TemplateError("chip_container 需要 plan_child 回调来规划子块")
+    # 子块 solver 都在原点附近排版，所以"保持原位"的子块必须显式挪回去。
+    # 快照来自 ctx.orig_poses —— 那是**任何 solver 动手之前**的全量位姿，
+    # 不能用 by_ref：容器的 by_ref 只含芯片本身（成员来自 slots）。
+    orig_pose = dict(ctx.orig_poses or {})
+
+    slots: list[_ChildSlot] = []
+    used = {chip.ref}
+    for raw in ctx.children or []:
+        plan = ctx.plan_child(raw)
+        used.update(c.ref for c in plan.comps)
+        # 子块可自带 rotate：整体转 90° 的整数倍后再参与摆位。
+        # 这是"晶振横竖切换""排针换向"的统一出口，不必改各模板内部实现，
+        # 也不用为每种朝向再写一个模板。
+        rot_deg = raw.get("rotate")
+        if rot_deg:
+            plan.fragment.rotate(float(rot_deg))
+        slot = _classify_child(plan, chip_pin_net, chip_pins, tpl.power_place,
+                               priority=raw.get("priority"))
+        slots.append(slot)
+
+    # 不归容器管的子块：逐个器件还原到原锚点与朝向（保持原位 = 一个字都不动）。
+    # ``orig_poses`` 存的是**设计输入时**的位姿：
+    #   * existing 模式 → 器件在图上的真实位置，还原即"不动"；
+    #   * 全新构建 → 全是 (0,0)，此时"保持原位"没有参照，容器干脆不碰它，
+    #     让后续流程处理，**绝不把它们挪到原点**。
+    restored: list[str] = []
+    for s in slots:
+        if s.side != "keep" or not s.plan.comps:
+            continue
+        poses = [orig_pose.get(c.ref) for c in s.plan.comps]
+        # "有参考位姿"的判据：**整组里至少有一个器件不在原点**。
+        # 全新构建时所有器件都是 (0,0)，此时"保持原位"没有参照 ——
+        # 退回芯片下方，绝不把器件留在原点（那会导致整页越界）。
+        # 注意不能按"整组器件数 < 2"判断：4 颗去耦电容全在原点时也该走这条。
+        meaningful = [p for p in poses
+                      if p is not None and (abs(p[0]) > 1e-6 or abs(p[1]) > 1e-6)]
+        if not meaningful:
+            s.side = "below"
+            continue
+        for comp, pose in zip(s.plan.comps, poses):
+            if pose is None:
+                continue
+            comp.x, comp.y, comp.rotation, comp.mirror = pose
+            comp.bbox = pin_bbox(comp.part, comp.rotation, comp.mirror)
+        s.plan.fragment.recompute_bbox()
+        restored.append(s.plan.label)
+
+    # 容器的决策就是最终决策，别让组间拼装再改一遍位置
+    for s in slots:
+        if s.side != "keep":
+            s.plan.place = "zone"
+
+    # ---- 芯片先放到分区中心
+    chip_box = abs_rect(chip.bbox, chip.x, chip.y)
+    cx0 = (region.x1 + region.x2) / 2.0
+    cy0 = (region.y1 + region.y2) / 2.0
+    chip.x += cx0 - (chip_box[0] + chip_box[2]) / 2.0
+    chip.y += cy0 - (chip_box[1] + chip_box[3]) / 2.0
+    chip_box = abs_rect(chip.bbox, chip.x, chip.y)
+    chip_pins = {n: (chip.x + ox, chip.y + oy) for n, (ox, oy) in chip_offs.items()}
+
+    # ---- 主接口脚对齐目标（必须在**芯片居中之后**算：
+    #      用居中前的坐标会得到整页错位的 target，晶振被推到图页角落）
+    for s in slots:
+        hits = _chip_facing_pins(s.plan, chip_pin_net, chip_pins)
+        if not hits:
+            continue
+        if s.side in ("left", "right"):
+            ys = sorted(cy for _n, _cx, cy in hits)
+            s.target = ys[len(ys) // 2]
+        else:
+            xs = sorted(cx for _n, cx, _cy in hits)
+            s.target = xs[len(xs) // 2]
+
+    inner = (region.x1 + MARGIN, region.y1 + MARGIN,
+             region.x2 - MARGIN, region.y2 - MARGIN)
+    placed = [chip_box]
+    warnings: list[str] = []
+
+    # ---- 放置：优先级抢占 + 就近降级
+    #
+    # 每轮取**优先级最高**的未放子块，先试它的"理想位置"（贴着芯片、与接口脚对齐）。
+    # 理想位置被占了就**降级**：不再要求贴着芯片脚，沿该侧滑动；再不行换外圈；
+    # 最后试其它三侧。全都放不下才报 warning。
+    #
+    # 这样"必须贴近"只在**抢得到**的时候成立 —— 优先级高的先挑，
+    # 优先级低的绕开，而不是把低优先级的硬塞到远离芯片的地方。
+    def try_place(s: _ChildSlot, side: str, ring: int,
+                  align: bool) -> tuple[float, float, float, float] | None:
+        """在给定侧/圈里找一个空位；``align`` 决定是否对齐接口脚。"""
+        w, h = s.plan.width, s.plan.height
+        horizontal = side in ("left", "right")
+        # 该侧已占到的外缘（内圈 = 芯片边，外圈 = 已放子块的最外缘）
+        if horizontal:
+            edge = chip_box[0] if side == "left" else chip_box[2]
+            if ring > 1:
+                edges = [p[0] if side == "left" else p[2] for p in placed[1:]]
+                if not edges:
+                    return None
+                edge = (min(edges) if side == "left" else max(edges))
+            step = tpl.side_gap if ring == 1 else tpl.ring_gap
+            x_center = (edge - step - w / 2.0 if side == "left"
+                        else edge + step + w / 2.0)
+            # 外圈会一层层往外推，必须卡住分区边界，否则推到图页外面去
+            if x_center - w / 2.0 < inner[0] or x_center + w / 2.0 > inner[2]:
+                return None
+            want = (s.target if (align and s.target is not None)
+                    else (chip_box[1] + chip_box[3]) / 2.0)
+            start = _fit_along(
+                want - h / 2.0, h, inner[1], inner[3], placed,
+                lambda v, x=x_center, ww=w, hh=h: (x - ww / 2.0, v, x + ww / 2.0, v + hh),
+                tpl.side_gap * 0.4)
+            if start is None:
+                return None
+            return (x_center - w / 2.0, start, x_center + w / 2.0, start + h)
+
+        edge = chip_box[1] if side == "below" else chip_box[3]
+        if ring > 1:
+            edges = [p[1] if side == "below" else p[3] for p in placed[1:]]
+            if not edges:
+                return None
+            edge = (min(edges) if side == "below" else max(edges))
+        step = tpl.side_gap if ring == 1 else tpl.ring_gap
+        y_center = (edge - step - h / 2.0 if side == "below"
+                    else edge + step + h / 2.0)
+        if y_center - h / 2.0 < inner[1] or y_center + h / 2.0 > inner[3]:
+            return None
+        want = (s.target if (align and s.target is not None)
+                else (chip_box[0] + chip_box[2]) / 2.0)
+        start = _fit_along(
+            want - w / 2.0, w, inner[0], inner[2], placed,
+            lambda v, y=y_center, ww=w, hh=h: (v, y - hh / 2.0, v + ww, y + hh),
+            tpl.side_gap * 0.4)
+        if start is None:
+            return None
+        return (start, y_center - h / 2.0, start + w, y_center + h / 2.0)
+
+    # 显式 below 的子块先放：它们的位置是设计意图，不能被抢占。
+    pending = [s for s in slots if s.side not in ("keep",)]
+    pending.sort(key=lambda s: (
+        not _is_explicit_place(s),
+        -s.priority,
+        -s.plan.height,
+        s.plan.label,
+    ))
+    # 各侧已占用的组数：用来把子块**散开**，避免同一侧堆成一团。
+    side_usage: dict[str, int] = {}
+    # 接芯片的信号网集合：用来判断子块该朝哪边转。
+    chip_nets = {n for n in chip_pin_net.values() if n and _role_of(n) == "signal"}
+
+    for s in pending:
+        primary = s.side
+        # 候选枚举：**四侧全部平等参与**，但用"这一侧已经放了几组"做首要惩罚。
+        #
+        # 为什么可以这样：每个二级分区对外只通过**网名**连接，组内是自洽的一坨。
+        # 一旦接受"对外走网名"，这个子块放哪一侧都不影响电气正确性。
+        #
+        # 为什么要惩罚拥挤：同一侧堆三组会把导线挤成一团——晶振和复位都挤在芯片
+        # 左边时，复位的 NRST 要横穿晶振的线才能到芯片。**空着的侧优先**，
+        # 各组自然散开，交叉立刻减少（用户反馈的核心问题）。
+        #
+        # 排序：侧占用数 → 是否本侧 → 圈层 → 是否对齐接口脚 → 固定顺序（确定性）
+        side_order = ("left", "right", "below", "above")
+        candidates = []
+        for side in side_order:
+            for ring in (1, 2):
+                for align in (True, False):
+                    candidates.append((
+                        side_usage.get(side, 0),           # 空侧优先
+                        0 if side == primary else 1,       # 其次本侧
+                        ring,                              # 内圈优先
+                        0 if align else 1,                 # 对齐优先
+                        side_order.index(side),            # 确定性
+                        side, ring, align,
+                    ))
+        candidates.sort()
+
+        chosen = None
+        for _u, _p, _r, _a, _i, side, ring, align in candidates:
+            # 朝向芯片：接了信号的要让**接口脚**贴着芯片（决定晶振本体在内侧
+            # 还是外侧）；没接信号的排针则背对就翻 180°。
+            # 必须在**试放之前**纠正：转向会改变宽高，先摆后转会让占位算错。
+            _orient_child(s.plan, side, chip_nets)
+            rect = try_place(s, side, ring, align)
+            if rect is not None:
+                chosen = (side, ring, rect)
+                break
+        if chosen is None:
+            warnings.append(f"子块 {s.plan.label} 在分区内找不到位置")
+            continue
+        side, ring, rect = chosen
+        s.side = side
+        s.ring = ring
+        s.plan.translate(((rect[0] + rect[2]) / 2.0) - s.plan.center[0],
+                         ((rect[1] + rect[3]) / 2.0) - s.plan.center[1])
+        placed.append(s.plan.bbox)
+        side_usage[side] = side_usage.get(side, 0) + 1
+        if side != primary:
+            # 跨到对侧：对外连接必然走网名。这不是错误，只是提示人工复核。
+            warnings.append(
+                f"子块 {s.plan.label} 原定 {primary} 侧放不下，已移到 {side}（对外走网名）"
+            )
+        elif ring > 1:
+            warnings.append(f"子块 {s.plan.label} 的理想位置被占，已放到 {side} 外圈")
+    placed_comps = [chip] + [c for s in slots if s.side != "keep" for c in s.plan.comps]
+    entries = [{
+        "slot": "chip", "index": 0, "ref": chip.ref,
+        "x": round(chip.x, 2), "y": round(chip.y, 2),
+        "rotation": chip.rotation, "mirror": chip.mirror,
+    }]
+    for s in slots:
+        if s.side == "keep":
+            entries.append({"slot": "keep", "index": 0, "ref": s.plan.label,
+                            "x": None, "y": None, "rotation": None, "mirror": None})
+            continue
+        for e in s.plan.entries:
+            # slot 名写成 ``子块名|侧圈:槽位``。
+            # 布线器靠 group_map 判断"跨二级分区"，容器里每个子块**本来就是**一个
+            # 独立分区；若都归属容器一个标签，布线器会以为它们同组，
+            # 于是把相隔数百单位的连接硬画成导线（绕满整幅图），而不是用网名。
+            entries.append({
+                **e,
+                "slot": f"{s.plan.label}|{s.side}{s.ring}:{e.get('slot') or ''}",
+                "child_label": s.plan.label,
+            })
+
+    frag = _finalize(placed_comps, entries, [(None, 0, c.ref) for c in placed_comps], pin_net)
+    frag.warnings = list(warnings) + [
+        f"子块 {s.plan.label} 保持原位（未接入芯片信号，留给人工布局）"
+        for s in slots if s.side == "keep"
+    ]
+    frag.untouched = [c for s in slots if s.side == "keep" for c in s.plan.comps]
+    frag.kept_labels = [s.plan.label for s in slots if s.side == "keep"]
+    return frag
+
+
+# ---------------------------------------------------------------------------
+# 四脚晶振（无源 / 有源）
+# ---------------------------------------------------------------------------
+
+@dataclass
+class OscShape:
+    """四脚晶振的引脚角色。
+
+    四脚封装里引脚是**按角色**而不是按位置命名的，且无源/有源完全不同：
+
+    * 无源：2 个电极脚 + 2 个外壳地脚（对角分布）
+    * 有源：VCC / GND / OUT / EN 各一个
+
+    所以角色必须从**网表**推，不能按引脚号写死——不同厂家、不同封装的编号顺序不一样。
+    """
+
+    ref: str
+    electrodes: dict[str, str] = field(default_factory=dict)   # 无源：脚 -> 网
+    grounds: list[str] = field(default_factory=list)
+    vcc: str = ""
+    out: str = ""
+    enable: str = ""
+    pin_of: dict[str, str] = field(default_factory=dict)       # 角色 -> 脚号
+
+
+def _osc_net(comp, num: str, pin_net: dict[tuple[str, str], str]) -> str:
+    return pin_net.get((comp.ref, num)) or ""
+
+
+def _detect_passive_osc(comps: list[Any],
+                        pin_net: dict[tuple[str, str], str]) -> OscShape:
+    """识别四脚**无源**晶振：2 个电极脚（接电容）+ 2 个外壳地脚。"""
+    four = [c for c in comps if len(c.part.pins) == 4]
+    if len(four) != 1:
+        raise TemplateError(
+            f"osc_4pin_passive 需要恰好 1 个四脚晶振，当前 {len(four)} 个："
+            f"{'、'.join(c.ref for c in four) or '无'}"
+        )
+    xtal = four[0]
+    shape = OscShape(ref=xtal.ref)
+    for pin in xtal.part.pins:
+        net = _osc_net(xtal, pin.number, pin_net)
+        if not net:
+            raise TemplateError(
+                f"{xtal.ref}.{pin.number} 没有接网络；四脚晶振要求每个脚都接入网表"
+            )
+        if _role_of(net) == "gnd":
+            shape.grounds.append(pin.number)
+        else:
+            shape.electrodes[pin.number] = net
+    if len(shape.electrodes) != 2 or len(shape.grounds) != 2:
+        detail = "、".join(
+            f"{p.number}={_osc_net(xtal, p.number, pin_net) or '(未接)'}"
+            for p in xtal.part.pins
+        )
+        raise TemplateError(
+            "四脚**无源**晶振要求 2 个电极脚（非 GND）和 2 个外壳地脚（GND），"
+            f"当前识别到 {len(shape.electrodes)} 电极 / {len(shape.grounds)} 地脚。"
+            f"引脚：{detail}。若这是有源晶振，请改用 template=osc_4pin_active"
+        )
+    return shape
+
+
+def _detect_active_osc(comps: list[Any],
+                       pin_net: dict[tuple[str, str], str]
+                       ) -> OscShape:
+    """识别四脚**有源**晶振：VCC / GND / OUT / EN。
+
+    判据（顺序很重要）：
+
+    1. **GND**：网络角色是 GND；
+    2. **VCC**：网络角色是电源，或该网挂着"另一端接 GND 的电容"（去耦电容）；
+    3. **OUT**：网络通向一个两脚串联器件（源端匹配电阻）的另一端，或是点名的信号网；
+    4. **EN**：剩下的那个（悬空 / 接 GND / 拉高 都可能，由设计决定）。
+
+    可选件（串联电阻、去耦电容）**缺席时不许报错**——它们是设计选择，
+    不是拓扑必需品。检测时只在"存在"时才用它们做判据。
+    """
+    four = [c for c in comps if len(c.part.pins) == 4]
+    if len(four) != 1:
+        raise TemplateError(
+            f"osc_4pin_active 需要恰好 1 个四脚有源晶振，当前 {len(four)} 个："
+            f"{'、'.join(c.ref for c in four) or '无'}"
+        )
+    osc = four[0]
+    others = [c for c in comps if c is not osc]
+
+    def net_touches_cap_to_gnd(net: str) -> bool:
+        for c in others:
+            if len(c.part.pins) != 2:
+                continue
+            nets = [_osc_net(c, p.number, pin_net) for p in c.part.pins]
+            if net in nets and any(_role_of(n) == "gnd" for n in nets if n):
+                return True
+        return False
+
+    def net_leads_to_series(net: str) -> bool:
+        for c in others:
+            if len(c.part.pins) != 2:
+                continue
+            nets = [_osc_net(c, p.number, pin_net) for p in c.part.pins]
+            if net in nets and any(n and net not in (n,) for n in nets):
+                return True
+        return False
+
+    shape = OscShape(ref=osc.ref)
+    floats: list[str] = []
+    counts: dict[str, int] = {}
+    for (_r, _n), _v in pin_net.items():
+        counts[_v] = counts.get(_v, 0) + 1
+    for pin in osc.part.pins:
+        net = _osc_net(osc, pin.number, pin_net)
+        # 「悬空」的判据要排除电源/GND：它们靠全局旗标并网，**在组内通常只有 1 个脚**，
+        # 把 VCC 当成悬空脚会让整块电路认不出电源。
+        if not net or (_role_of(net) not in ("power", "gnd") and counts.get(net, 0) < 2):
+            floats.append(pin.number)
+            continue
+        role = _role_of(net)
+        if role == "gnd":
+            shape.grounds.append(pin.number)
+            shape.pin_of["gnd"] = pin.number
+        elif role == "power" or net_touches_cap_to_gnd(net):
+            if not shape.vcc:
+                shape.vcc = net
+                shape.pin_of["vcc"] = pin.number
+        elif not shape.out and net_leads_to_series(net):
+            shape.out = net
+            shape.pin_of["out"] = pin.number
+
+    # 剩下的信号脚当 OUT；再剩下的当 EN
+    for pin in osc.part.pins:
+        num = pin.number
+        if num in shape.pin_of.values() or num in floats:
+            continue
+        net = _osc_net(osc, num, pin_net)
+        if not shape.out:
+            shape.out = net
+            shape.pin_of["out"] = num
+        elif not shape.enable:
+            shape.enable = net
+            shape.pin_of["enable"] = num
+
+    # 悬空脚：唯一候选就是 EN（用户画的参考里 EN 就是悬空的）
+    for num in floats:
+        if not shape.enable:
+            shape.enable = ""
+            shape.pin_of["enable"] = num
+
+    if not shape.vcc:
+        detail = "、".join(
+            f"{p.number}={_osc_net(osc, p.number, pin_net) or '(未接)'}"
+            for p in osc.part.pins
+        )
+        raise TemplateError(
+            "四脚**有源**晶振认不出电源脚。判据是「网名属于电源」或「该网挂着到 GND 的"
+            "去耦电容」——两者都没有时无法区分 VCC 与 EN。"
+            f"引脚：{detail}。"
+            "请给 VCC 网络起名（如 +3V3），或保留电源去耦电容在组内。"
+            "若这是无源晶振，请改用 template=osc_4pin_passive"
+        )
+    return shape
+
+
+def _put_pin_at(comp, num: str, target: tuple[float, float]) -> None:
+    """平移器件，使 ``num`` 这个脚落到 ``target``。"""
+    ox, oy = rotated_offsets(comp.part, comp.rotation, comp.mirror)[num]
+    comp.x = target[0] - ox
+    comp.y = target[1] - oy
+
+
+def _attach_sideways(comp, net: str, want: tuple[float, float],
+                     pin_net: dict[tuple[str, str], str],
+                     at: tuple[float, float]) -> str:
+    """把两脚件的 ``net`` 脚朝 ``want`` 出线，并放到 ``at``。返回该脚号。"""
+    rot, mirror = _orient_toward(comp, net, want, pin_net)
+    comp.rotation, comp.mirror = rot, mirror
+    comp.bbox = pin_bbox(comp.part, rot, mirror)
+    num = next(p.number for p in comp.part.pins
+               if pin_net.get((comp.ref, p.number)) == net)
+    _put_pin_at(comp, num, at)
+    return num
+
+
+@register_topology("osc_4pin_passive")
+def _layout_osc_4pin_passive(ctx: SolveContext) -> Fragment:
+    """四脚无源晶振：两个电极各带一颗负载电容到 GND，两个外壳地脚各自接地。
+
+    画法（对应用户参考页里最省折弯的一种）：
+
+    ::
+
+        [C_a]──┬──┐            ┌──┬──[C_b]
+               │  X(4pin)     │
+              GND └───────────┘ GND
+
+    电极脚在封装里是**对角**分布的（左下 / 右上），所以两颗电容天然一高一低；
+    每颗电容直接水平引出，零折弯——这正是参考页里 X1 的接法。
+    """
+    tpl = ctx.tpl
+    by_ref = ctx.by_ref
+    nets = merge_net_sources(ctx.net_groups or {}, ctx.nets)
+    pin_net = _pin_net_map(nets)
+
+    comps = [by_ref[r] for r in sorted(by_ref)]
+    shape = _detect_passive_osc(comps, pin_net)
+    xtal = by_ref[shape.ref]
+    caps = [c for c in comps if c is not xtal]
+
+    # 朝向：晶振按槽位首选朝向摆正；电容各自朝晶振出线
+    slot = tpl.slots[0] if tpl.slots else Slot("xtal")
+    xtal.rotation = slot.rot[0] if slot.rot else 0.0
+    xtal.mirror = False
+    xtal.bbox = pin_bbox(xtal.part, xtal.rotation, xtal.mirror)
+    _set_center(xtal, 0.0, 0.0)
+
+    offs = rotated_offsets(xtal.part, xtal.rotation, xtal.mirror)
+    box = pin_bbox(xtal.part, xtal.rotation, xtal.mirror)
+    body_left, body_right = box[0], box[2]
+
+    used: set[str] = set()
+    for num, net in sorted(shape.electrodes.items()):
+        hit = [c for c in caps
+               if c.ref not in used
+               and any(pin_net.get((c.ref, p.number)) == net for p in c.part.pins)]
+        if len(hit) != 1:
+            raise TemplateError(
+                f"电极 {xtal.ref}.{num}（网络 {net!r}）应恰好接 1 颗负载电容，"
+                f"当前 {len(hit)} 颗：{'、'.join(c.ref for c in hit) or '无'}"
+            )
+        cap = hit[0]
+        used.add(cap.ref)
+        ex, ey = offs[num]
+        px = xtal.x + ex
+        py = xtal.y + ey
+        # 电极在本体左侧就向左挂，右侧就向右挂。
+        # 注意 ``want`` 是「该电容的电极脚朝哪边出线」——必须**朝向晶振**，
+        # 也就是与摆放方向相反。写反了电容会翻过来、本体压到晶振上。
+        side = -1.0 if ex < 0 else 1.0
+        want = (-side, 0.0)
+        target = (px + side * tpl.branch_gap, py)
+        _attach_sideways(cap, net, want, pin_net, target)
+        # 电容本体若压到晶振本体，往外推
+        for _ in range(6):
+            cbox = abs_rect(cap.bbox, cap.x, cap.y)
+            overlap = not (cbox[2] <= body_left or cbox[0] >= body_right)
+            if not overlap:
+                break
+            cap.x += side * 10.0
+
+    entries = [{
+        "slot": "xtal" if c is xtal else "cap", "index": 0, "ref": c.ref,
+        "x": round(c.x, 2), "y": round(c.y, 2),
+        "rotation": c.rotation, "mirror": c.mirror,
+    } for c in comps]
+    instances = [(None, 0, c.ref) for c in comps]
+    return _finalize(comps, entries, instances, pin_net)
+
+
+@register_topology("osc_4pin_active")
+def _layout_osc_4pin_active(ctx: SolveContext) -> Fragment:
+    """四脚有源晶振：左侧电源+使能，右侧输出+地。
+
+    ::
+
+        [C]  VCC ┌─────────┐ OUT  [R]── OUT
+         │   EN  │  OSC    │ GND
+        GND      └─────────┘      GND
+
+    两个可选件：
+
+    * ``series``（源端匹配电阻，如 33Ω）—— 有就接在 OUT 与外部之间，没有 OUT 直出；
+    * ``cap``（电源去耦）—— 有就贴在 VCC 脚旁，没有就不放。
+
+    使能脚按设计决定接地 / 拉高 / 悬空，布局上只保证它**朝外有空间**，
+    具体接什么由网表决定，模板不替设计者做主。
+    """
+    tpl = ctx.tpl
+    by_ref = ctx.by_ref
+    nets = merge_net_sources(ctx.net_groups or {}, ctx.nets)
+    pin_net = _pin_net_map(nets)
+
+    comps = [by_ref[r] for r in sorted(by_ref)]
+    shape = _detect_active_osc(comps, pin_net)
+    osc = by_ref[shape.ref]
+    others = [c for c in comps if c is not osc]
+
+    slot = tpl.slots[0] if tpl.slots else Slot("osc")
+    # 朝向：让 VCC/EN 落在左、OUT/GND 落在右。枚举四种朝向取"VCC 脚 x 最小"的那个。
+    vcc_num = shape.pin_of.get("vcc")
+    best: tuple[float, float] | None = None
+    for rot in (slot.rot or (0.0, 180.0)):
+        for mirror in (False, True):
+            offs = rotated_offsets(osc.part, rot, mirror)
+            if vcc_num not in offs:
+                continue
+            key = offs[vcc_num][0]          # 越小越好（VCC 在左）
+            if best is None or key < best[0]:
+                best = (key, rot, mirror)
+    rot, mirror = (best[1], best[2]) if best else (0.0, False)
+    osc.rotation, osc.mirror = rot, mirror
+    osc.bbox = pin_bbox(osc.part, rot, mirror)
+    _set_center(osc, 0.0, 0.0)
+
+    offs = rotated_offsets(osc.part, osc.rotation, osc.mirror)
+    box = pin_bbox(osc.part, osc.rotation, osc.mirror)
+    osc_body = body_bbox(osc.part, osc.rotation, osc.mirror)
+    # 贴靠基准用**本体矩形**，不用引脚包围盒：
+    # 引脚盒含 PAD 外扩 10，从它算间隙会让本体实际相贴（实测 C36 压到 X4 上）。
+    base = abs_rect(osc_body, osc.x, osc.y) if osc_body else abs_rect(box, osc.x, osc.y)
+
+    def pin_xy(num: str) -> tuple[float, float]:
+        ox, oy = offs[num]
+        return (osc.x + ox, osc.y + oy)
+
+    # ---- 去耦电容（可选）：挂在 VCC 脚外侧
+    # 方向按参考图的惯例：电容**竖放**，电源脚朝上、GND 脚朝下；
+    # 它和 VCC 脚之间是一条水平短线。若让电容横放，GND 会甩到最外侧，
+    # 与「电源在上、GND 在下」的阅读习惯相反。
+    cap = next((c for c in others
+                if len(c.part.pins) == 2
+                and any(pin_net.get((c.ref, p.number)) == shape.vcc
+                        for p in c.part.pins)), None)
+    if cap is not None:
+        vx, vy = pin_xy(vcc_num)
+        side = -1.0 if vx <= 0 else 1.0
+        # 不同符号的「天然朝向」不一样（有的电容符号本地就是竖的），
+        # 所以不能写死 rots——让它在四个朝向里找"电源脚朝上"的那个；
+        # 找不到（符号只支持水平出线）就退回水平引出。
+        try:
+            rot, mirror = _orient_toward(cap, shape.vcc, (0.0, 1.0), pin_net)
+        except TemplateError:
+            rot, mirror = _orient_toward(cap, shape.vcc, (-side, 0.0), pin_net)
+        cap.rotation, cap.mirror = rot, mirror
+        cap.bbox = pin_bbox(cap.part, rot, mirror)
+        num = next(p.number for p in cap.part.pins
+                   if pin_net.get((cap.ref, p.number)) == shape.vcc)
+        # 偏移从**本体边缘**算：本体边缘 + branch_gap + 电容半宽
+        # 半宽按 x 方向取（电容此时已定向）
+        half_x = (cap.bbox[2] - cap.bbox[0]) / 2.0
+        edge = base[0] if side < 0 else base[2]
+        _put_pin_at(cap, num, (edge + side * (tpl.branch_gap + half_x), vy))
+
+    # ---- 源端匹配电阻（可选）：横放在 OUT 脚外侧，与 OUT 脚同高
+    res = next((c for c in others
+                if len(c.part.pins) == 2 and c is not cap
+                and any(pin_net.get((c.ref, p.number)) == shape.out
+                        for p in c.part.pins)), None)
+    if res is not None and shape.out:
+        ox_, oy_ = pin_xy(shape.pin_of["out"])
+        side = 1.0 if ox_ >= 0 else -1.0
+        # 匹配电阻必须**横放**、与 OUT 脚同高：它是串联在输出通路上的，
+        # 竖放会让一头翘到别的行去，那条水平引出线就得穿过晶振区。
+        # 只在该器件的水平朝向（0/180）里挑，再按本体边缘定位。
+        try:
+            rot_r, mir_r = _orient_toward(res, shape.out, (-side, 0.0), pin_net,
+                                          rots=(0.0, 180.0))
+        except TemplateError:
+            rot_r, mir_r = res.rotation, res.mirror
+        res.rotation, res.mirror = rot_r, mir_r
+        res.bbox = pin_bbox(res.part, rot_r, mir_r)
+        num_r = next(p.number for p in res.part.pins
+                     if pin_net.get((res.ref, p.number)) == shape.out)
+        half_w = (res.bbox[2] - res.bbox[0]) / 2.0
+        edge = base[2] if side > 0 else base[0]
+        _put_pin_at(res, num_r, (edge + side * (tpl.branch_gap + half_w), oy_))
+
+    entries = []
+    for c in comps:
+        if c is osc:
+            role = "osc"
+        elif c is cap:
+            role = "cap"
+        elif c is res:
+            role = "series"
+        else:
+            role = "extra"
+        entries.append({
+            "slot": role, "index": 0, "ref": c.ref,
+            "x": round(c.x, 2), "y": round(c.y, 2),
+            "rotation": c.rotation, "mirror": c.mirror,
+        })
+    instances = [(None, 0, c.ref) for c in comps]
+    return _finalize(comps, entries, instances, pin_net)
+
+
+def _plan_group(raw_group: dict[str, Any], comps_by_ref: dict[str, Any],
+                pin_net: dict[tuple[str, str], str], nets: dict[str, list[str]],
+                net_groups: dict[str, list[tuple[str, str]]] | None = None,
+                region=None,
+                orig_poses: dict[str, tuple[float, float, float, bool]] | None = None,
+                ) -> GroupPlan:
+    label = str(raw_group.get("label") or "").strip()
+    if not label:
+        raise TemplateError("二级分区缺少 label")
+    tpl_name = str(raw_group.get("template") or "").strip()
+    if not tpl_name:
+        raise TemplateError(f"二级分区 {label!r} 缺少 template")
+    tpl = get_template(tpl_name)
+
+    # members 可以显式给，也可以完全由 slots 推导——AI 不该把同一批位号写两遍。
+    members = [str(r) for r in (raw_group.get("members") or [])]
+    if not members:
+        members = _members_from_slots(raw_group, tpl)
+    if not members:
+        if not tpl.requires_slots:
+            raise TemplateError(
+                f"二级分区 {label!r} 没有 members；模板 {tpl.name} 的器件角色由网表推导，"
+                "但**仍需列出参与布局的器件位号**"
+            )
+        raise TemplateError(f"二级分区 {label!r} 没有 members，也没给 slots")
+    pairs = normalize_assignment(raw_group, members, tpl) if tpl.requires_slots else []
+
+    comps = []
+    for ref in members:
+        comp = comps_by_ref.get(ref)
+        if comp is None:
+            raise TemplateError(f"二级分区 {label!r} 引用了未定义器件 {ref!r}")
+        comps.append(comp)
+    by_ref = {c.ref: c for c in comps}
+    pins_by_ref = {c.ref: [p.number for p in c.part.pins] for c in comps}
+
+    # 槽位实例：按**相对依赖拓扑序**展开，repeat 槽位按分配顺序
+    grouped: dict[str, list[str]] = {}
+    for ref, slot_name in pairs:
+        grouped.setdefault(slot_name, []).append(ref)
+
+    # 按 topology 查注册表分派。新增形态只要注册一个有同样签名的 solver，
+    # 这里不用改——这是"底层模板可被上层复用、新模板可增量补充"的前提。
+    solver = get_topology_solver(tpl.topology)
+    children = raw_group.get("children") or []
+    if children and not isinstance(children, list):
+        raise TemplateError(f"二级分区 {label!r} 的 children 必须是数组")
+
+    def _plan_child(raw_child: dict[str, Any]) -> "GroupPlan":
+        """容器递归规划子块：与顶层走同一套解析，所以子块可以是任意模板。"""
+        if not isinstance(raw_child, dict):
+            raise TemplateError(f"分区 {label!r} 的 children 元素必须是对象")
+        return _plan_group(raw_child, comps_by_ref, pin_net, nets, net_groups, region,
+                           orig_poses=orig_poses)
+
+    frag = solver(SolveContext(
+        tpl=tpl, grouped=grouped, by_ref=by_ref,
+        pin_net=pin_net, nets=nets, pins_by_ref=pins_by_ref,
+        net_groups=dict(net_groups or {}),
+        children=list(children),
+        plan_child=_plan_child if children else None,
+        region=region,
+        orig_poses=dict(orig_poses or {}),
+    ))
+
+    place = str(raw_group.get("place") or tpl.default_place or "right")
+    # 记录"place 是用户显式写的还是模板默认值"。容器要区分这两者：
+    # 模板默认 too 只是**兜底**（比如 bridge_4arm 默认 below），
+    # 不能当成"用户指定放到下方"，否则只接电源的子块会被迫下移而不是保持原位。
+    place_explicit = bool(raw_group.get("place"))
+    zone = raw_group.get("zone") or raw_group.get("bbox")
+    if zone is not None:
+        if not (isinstance(zone, (list, tuple)) and len(zone) == 4):
+            raise TemplateError(f"分区 {label!r} 的 zone 必须是 [x1,y1,x2,y2]")
+        place = "zone"
+        place_explicit = True
+    plan = GroupPlan(label=label, template=tpl.name, place=place,
+                     fragment=frag,
+                     zone=[float(v) for v in zone] if zone else None)
+    plan.place_explicit = place_explicit
+    # 容器的子块已经由容器摆好，不能再被组间拼装当成独立组搬一次
+    if children:
+        plan.place = "center"
+    return plan
+
+
+# ---------------------------------------------------------------------------
+# 组间拼装
+# ---------------------------------------------------------------------------
+
+def _side_key(place: str) -> str | None:
+    """把 place 归到四条边之一；左右两侧各只有一列，上下两侧各只有一行。"""
+    if place in ("left", "edge_left"):
+        return "left"
+    if place in ("right", "edge_right"):
+        return "right"
+    if place in ("above", "edge_top"):
+        return "above"
+    if place in ("below", "edge_bottom"):
+        return "below"
+    return None
+
+
+def _ideal_center(plan: GroupPlan, anchor: GroupPlan, inner: tuple[float, float, float, float],
+                  gap: float, boundary: dict[str, float]) -> tuple[float, float]:
+    """算该组的理想中心。
+
+    ``edge_*`` 是**贴分区边**，与 ``left/right/above/below``（贴芯片边）是两回事：
+    排针这类接口器件要靠图页边，否则会被挤到芯片旁边、占掉布线通道。
+    同侧的第 n 个组沿该侧向外叠一层，而不是和第一个组抢同一列。
+    """
+    x1, y1, x2, y2 = inner
+    ax0, ay0, ax1, ay1 = anchor.bbox
+    acx, acy = anchor.center
+    w, h = plan.width, plan.height
+    place = plan.place
+
+    if place == "edge_left":
+        return (x1 + w / 2.0, boundary.get("edge_left", acy))
+    if place == "edge_right":
+        return (x2 - w / 2.0, boundary.get("edge_right", acy))
+    if place == "edge_top":
+        return (boundary.get("edge_top", acx), y2 - h / 2.0)
+    if place == "edge_bottom":
+        return (boundary.get("edge_bottom", acx), y1 + h / 2.0)
+
+    side = _side_key(place) or "right"
+    if side == "left":
+        outer = boundary.get("left", ax0)
+        return (outer - gap - w / 2.0, acy)
+    if side == "right":
+        outer = boundary.get("right", ax1)
+        return (outer + gap + w / 2.0, acy)
+    if side == "above":
+        outer = boundary.get("above", ay1)
+        return (acx, outer + gap + h / 2.0)
+    if side == "below":
+        outer = boundary.get("below", ay0)
+        return (acx, outer - gap - h / 2.0)
+    return (acx, acy)
+
+
+def _push_boundary(boundary: dict[str, float], plan: GroupPlan, gap: float) -> None:
+    """记录该组占掉的那一侧，后续同侧的组往外叠。
+
+    贴边的组（edge_*）沿边**纵向**排开：第二个贴边组放到第一个的下方/上方，
+    而不是横向挤进图页内——横向挤会占掉本该留给布线的通道。
+    """
+    x0, y0, x1, y1 = plan.bbox
+    place = plan.place
+    if place == "edge_left":
+        boundary["edge_left"] = boundary.get("edge_left", plan.center[1]) - (y1 - y0) * 0.5 - gap
+        return
+    if place == "edge_right":
+        boundary["edge_right"] = boundary.get("edge_right", plan.center[1]) - (y1 - y0) * 0.5 - gap
+        return
+    if place == "edge_top":
+        boundary["edge_top"] = boundary.get("edge_top", plan.center[0]) + (x1 - x0) * 0.5 + gap
+        return
+    if place == "edge_bottom":
+        boundary["edge_bottom"] = boundary.get("edge_bottom", plan.center[0]) + (x1 - x0) * 0.5 + gap
+        return
+    side = _side_key(place)
+    if side is None:
+        return
+    if side == "left":
+        boundary["left"] = min(boundary.get("left", x1), x0)
+    elif side == "right":
+        boundary["right"] = max(boundary.get("right", x0), x1)
+    elif side == "above":
+        boundary["above"] = max(boundary.get("above", y0), y1)
+    elif side == "below":
+        boundary["below"] = min(boundary.get("below", y1), y0)
+
+
+def _shared_signal_count(plan: GroupPlan, anchor: GroupPlan) -> int:
+    """该组与锚定组共享多少个信号网——共享越多，越该贴着芯片放。"""
+    mine = {net for net in plan.ports if _role_of(net) == "signal"}
+    theirs = {net for net in anchor.ports if _role_of(net) == "signal"}
+    return len(mine & theirs)
+
+
+def _side_axis(place: str) -> str | None:
+    """该 place 下「可以自由滑动」的轴：左右置放滑 y，上下置放滑 x。"""
+    if place in ("left", "right", "edge_left", "edge_right"):
+        return "y"
+    if place in ("above", "below", "edge_top", "edge_bottom"):
+        return "x"
+    return None
+
+def _aligned_center(plan: GroupPlan, place: str,
+                    partner_pins: dict[str, list[tuple[float, float]]]) -> float | None:
+    """沿自由轴对齐接口脚后，该组「中心」应落在的坐标。
+
+    老师建议里的「对齐接口」落到代码就是这一步：模板只决定同组的相对关系；
+    组摆到芯片哪一侧之后，还要沿该侧滑动，让 OSC_IN 的负载电容脚与 MCU 的
+    OSC_IN 脚同高，网络才能一条直线接过去，不必绕行。
+
+    返回 None 表示该方位没有自由轴或没有可对齐的信号脚，调用方保持原居中。
+    """
+    axis = _side_axis(place)
+    if axis is None or not partner_pins:
+        return None
+    idx = 1 if axis == "y" else 0
+    cx, cy = plan.center
+    center_axis = cy if axis == "y" else cx
+    wanted: list[float] = []
+    for net, pins in plan.ports.items():
+        if _role_of(net) != "signal":
+            continue
+        partners = partner_pins.get(net) or []
+        if not partners:
+            continue
+        mine = sorted(p[idx] - center_axis for p in pins)
+        theirs = sorted(p[idx] for p in partners)
+        # 单脚对单脚：直接对齐；多脚：对齐两组中位数，保证整体居中
+        wanted.append(theirs[len(theirs) // 2] - mine[len(mine) // 2])
+    if not wanted:
+        return None
+    wanted.sort()
+    return wanted[len(wanted) // 2]
+
+
+def _overlaps(rect: tuple[float, float, float, float],
+              placed: Iterable[tuple[float, float, float, float]], tol: float = 0.0) -> bool:
+    return any(rects_overlap(rect, other, tol=tol) for other in placed)
+
+
+def _has_clearance(rect: tuple[float, float, float, float],
+                   placed: Iterable[tuple[float, float, float, float]],
+                   gap: float) -> bool:
+    """rect 与所有已占位置之间至少留出 gap 的净空。
+
+    ⚠️ 不能用 ``rects_overlap(..., tol=gap)`` 代替：那是在**允许真实重叠** gap 个单位，
+    不是要求间隙。曾经这样写导致复位组和晶振组视觉上叠了 10 个单位。
+    """
+    x0, y0, x1, y1 = rect
+    grown = (x0 - gap, y0 - gap, x1 + gap, y1 + gap)
+    return not _overlaps(grown, placed, tol=0.0)
+
+
+def _grid(a: float, b: float, step: float) -> list[float]:
+    """[a, b] 上按 step 取候选位置，含两端。"""
+    if b - a < step:
+        return [a]
+    out = [a + i * step for i in range(int((b - a) // step) + 1)]
+    if out[-1] < b - 1e-9:
+        out.append(b)
+    return out
+
+
+def _place_group(plan: GroupPlan, ideal: tuple[float, float],
+                 inner: tuple[float, float, float, float],
+                 placed: list[tuple[float, float, float, float]],
+                 gap: float) -> bool:
+    """把整组平移到离理想位置最近的空位（组是刚体，内部相对关系不动）。
+
+    搜索顺序体现方位语义：左右置放的组**先固定列、再沿列滑动**，滑不动才换列；
+    上下置放的组先固定行、再沿行滑动。逐格比欧氏距离会让组为了躲开几十单位
+    就往芯片外侧多开一列，读图时就成了「同侧串联电路被拆到两列」。
+    """
+    x1, y1, x2, y2 = inner
+    w, h = plan.width, plan.height
+    if w > x2 - x1 or h > y2 - y1:
+        return False
+    axis = _side_axis(plan.place)
+    cx, cy = plan.center
+    want_x = ideal[0] - w / 2.0      # 理想左边界
+    want_y = ideal[1] - h / 2.0      # 理想下边界
+    xs = _grid(x1, x2 - w, GRID)
+    ys = _grid(y1, y2 - h, GRID)
+
+    def free(x: float, y: float) -> bool:
+        return _has_clearance((x, y, x + w, y + h), placed, gap)
+
+    # 在全部空位里取「离理想位置最近」，横向距离作为 tie-break 的更重项：
+    # 左右置放的组被挤走时先在同一列上下滑动，实在不行才换列，
+    # 否则同侧串联的两级电路会被拆到两列，读图时看不出是一路的。
+    best: tuple[tuple[float, float], float, float] | None = None
+    for x in xs:
+        for y in ys:
+            if not free(x, y):
+                continue
+            dx = abs(x - want_x)
+            dy = abs(y - want_y)
+            key = (round(dx + dy, 3), round(dx, 3))
+            if axis == "x":     # 上下置放：优先在同一行左右滑动
+                key = (round(dx + dy, 3), round(dy, 3))
+            if best is None or key < best[0]:
+                best = (key, x, y)
+    if best is None:
+        return False
+    _key, bx, by = best
+    plan.translate(bx - (cx - w / 2.0), by - (cy - h / 2.0))
+    return True
+
+
+def _collect_partner_pins(plans: Iterable[GroupPlan]) -> dict[str, list[tuple[float, float]]]:
+    out: dict[str, list[tuple[float, float]]] = {}
+    for plan in plans:
+        for net, pins in plan.ports.items():
+            out.setdefault(net, []).extend(pins)
+    return out
+
+
+def assemble(plans: list[GroupPlan], region, gap: float = GAP,
+             margin: float = MARGIN) -> list[str]:
+    """组间拼装：锚定组居中，其余组按 place 落位并沿侧边对齐接口脚。
+
+    电源旗标不在这里预留位置：芯片四周的旗标槽一旦参与避让，二级分区会被
+    整片推离芯片，晶振/复位这类"必须贴着引脚"的电路就摆不回该在的位置。
+    旗标由布线器在剩余空间里就近放；放不下时它会明确报「已贴脚放置」。
+    """
+    warnings: list[str] = []
+    if not plans:
+        return warnings
+    x1, y1, x2, y2 = region.x1 + margin, region.y1 + margin, region.x2 - margin, region.y2 - margin
+
+    anchor = next((p for p in plans if p.place == "center"), None)
+    if anchor is None:
+        anchor = max(plans, key=lambda p: max((len(c.part.pins) for c in p.comps), default=0))
+
+    # 锚定组：水平居中，垂直略高于分区中线（给去耦/接口留出下方空间）
+    cx, cy = region.x1 + region.width / 2.0, region.y1 + region.height / 2.0 + region.height * 0.08
+    ax, ay = anchor.center
+    anchor.translate(cx - ax, cy - ay)
+
+    placed: list[tuple[float, float, float, float]] = [anchor.bbox]
+
+    # 与芯片共享信号网多的组先占内圈，其余往外叠；同侧只有一个组时才不会被挤走。
+    rest = sorted([p for p in plans if p is not anchor],
+                  key=lambda p: (-_shared_signal_count(p, anchor),
+                                 -(p.width * p.height), p.label))
+    boundary: dict[str, float] = {}
+    for plan in rest:
+        w, h = plan.width, plan.height
+        if w > x2 - x1 or h > y2 - y1:
+            warnings.append(f"二级分区 {plan.label}（{w:g}×{h:g}）超出分区可用范围")
+            continue
+        if plan.zone and len(plan.zone) == 4:
+            zx0, zy0, zx1, zy1 = plan.zone
+            px, py = plan.center
+            plan.translate((zx0 + zx1) / 2.0 - px, (zy0 + zy1) / 2.0 - py)
+            if _overlaps(plan.bbox, placed, tol=0.0):
+                warnings.append(f"二级分区 {plan.label} 的 zone 与其他分区重叠")
+            placed.append(plan.bbox)
+            continue
+
+        partner_pins = _collect_partner_pins([anchor])
+        ideal = _ideal_center(plan, anchor, (x1, y1, x2, y2), gap, boundary)
+        aligned = _aligned_center(plan, plan.place, partner_pins)
+        axis = _side_axis(plan.place)
+        if aligned is not None and axis == "y":
+            ideal = (ideal[0], aligned)
+        elif aligned is not None and axis == "x":
+            ideal = (aligned, ideal[1])
+        if not _place_group(plan, ideal, (x1, y1, x2, y2), placed, gap):
+            warnings.append(f"二级分区 {plan.label} 在分区内放不下，已保留在锚点附近")
+        placed.append(plan.bbox)
+        _push_boundary(boundary, plan, gap)
+    return warnings
+
+
+# ---------------------------------------------------------------------------
+# 对外入口
+# ---------------------------------------------------------------------------
+
+@dataclass
+class LayoutResult:
+    plans: list[GroupPlan] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def report(self) -> list[dict[str, Any]]:
+        return [p.to_dict() for p in self.plans]
+
+    def slot_rows(self) -> list[tuple[str, str, str, float, float, float]]:
+        rows = []
+        for p in self.plans:
+            for e in p.entries:
+                rows.append((p.label, p.template, e["ref"], e["x"], e["y"], e["rotation"]))
+        return rows
+
+
+def net_pin_groups(ir, page: str = "") -> dict[str, list[tuple[str, str]]]:
+    """把 IR 的**全部连通组**整理成 ``net_ident -> [(REF, PIN)]``。
+
+    含有名网络（ident = 网名）与无名网络（ident = ``unnamed#k``）。
+
+    为什么要这一层：模板的 ``nets`` 来自 design spec，只声明"这条设计意图要连谁"。
+    但已存在的电路（把现有器件重新摆位）上还有大量 spec 没写的连接，
+    而且新画的页常常完全没有网名。桥式/晶振这类**按连接形状识别**的拓扑必须读全量
+    连接关系，否则要么认不出，要么要求用户先给每个中点手工命名。
+
+    ⚠️ **必须按图页过滤**（``page``）。网表求解是全工程合并的：不同页上两根都叫
+    ``OSC_IN`` 的网会被并成一条。不过滤的话，P1 页的晶振（Y1/C1/U1）会混进
+    P5 页的晶振模板，`_infer_signal_endpoints` 就会拿到错误端点、
+    `build_topology` 也会在两张页的器件间建边。
+
+    无名组的 ident 按组内排序后的引脚标签编址，保证同一份工程每次得到相同标识
+    ——布局必须可复现。
+    """
+    from .conn import solve
+
+    netlist = solve(ir)
+    page_of = {f"{p.ref}-{pin.number}": p.page for p in ir.parts for pin in p.pins}
+    out: dict[str, list[tuple[str, str]]] = {}
+
+    def add(ident: str, labels: list[str]) -> None:
+        pins = []
+        for label in sorted(labels):
+            if page and page_of.get(label, page) != page:
+                continue
+            ref, num = label.split("-", 1)
+            pins.append((ref, num))
+        if pins:
+            out[ident] = pins
+
+    for net, labels in netlist.nets.items():
+        add(net, labels)
+    unnamed = [sorted(g) for g in netlist.unnamed if len(g) >= 2]
+    for idx, group in enumerate(sorted(unnamed)):
+        add(f"unnamed#{idx}", group)
+    return out
+
+
+def plan_layout(group_specs: list[dict[str, Any]], components: list[Any],
+                nets: dict[str, list[str]], region,
+                net_groups: dict[str, list[tuple[str, str]]] | None = None) -> LayoutResult:
+    """模板模式总入口：组内按槽位落位，组间按 place 拼装。
+
+    抛 ``TemplateError`` 表示 AI 输出不合规；返回结果里的 warnings 表示几何挤不下。
+
+    ``net_groups`` 是**无名网络**的引脚分组（``ident -> [REF.PIN]``）。传了它，
+    桥式这类"按连接形状识别"的拓扑才能在没有网名的电路上工作；不传则只认网名。
+    """
+    if not group_specs:
+        raise TemplateError("layout_mode=template 需要 layout_groups 至少有一个二级分区")
+
+    comps_by_ref = {c.ref: c for c in components}
+    pin_net = _pin_net_map(nets)
+    groups = dict(net_groups or {})
+    # 快照**任何 solver 动手之前**的器件位姿：容器要用它把"保持原位"的子块还原。
+    orig_poses = {
+        c.ref: (c.x, c.y, float(c.rotation or 0.0), bool(c.mirror)) for c in components
+    }
+
+    grouped: set[str] = set()
+    plans: list[GroupPlan] = []
+    frag_warnings: list[str] = []
+    for raw in group_specs:
+        if not isinstance(raw, dict):
+            raise TemplateError("layout_groups 的元素必须是对象")
+        plan = _plan_group(raw, comps_by_ref, pin_net, nets, groups, region,
+                           orig_poses=orig_poses)
+        grouped.update(c.ref for c in plan.comps)
+        # 容器会把"不归它管"的器件挂在 untouched 里：它们保持原位，但**算已分配**，
+        # 否则模板模式会误报"这些器件没有二级分区"。
+        grouped.update(c.ref for c in plan.fragment.untouched)
+        frag_warnings.extend(plan.fragment.warnings)
+        plans.append(plan)
+
+    loose = [c.ref for c in components if c.ref not in grouped]
+    if loose:
+        raise TemplateError(
+            "以下器件没有二级分区，模板模式要求全部器件都归属分区："
+            + "、".join(sorted(loose))
+        )
+
+    result = LayoutResult(plans=plans)
+    result.warnings.extend(frag_warnings)
+    # 容器已经自己摆好全部子块，不能再走组间拼装（否则会被当成独立组再搬一次）
+    if not any(p.fragment.untouched is not None and p.place == "center"
+               and p.template.startswith("chip_container") for p in plans):
+        result.warnings.extend(assemble(plans, region))
+    else:
+        # 混用容器与普通组时，普通组仍要拼装；容器组有 zone 也不用搬
+        rest = [p for p in plans if not p.template.startswith("chip_container")]
+        if rest:
+            result.warnings.extend(assemble(rest, region))
+    return result

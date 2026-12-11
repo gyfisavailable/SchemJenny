@@ -1,11 +1,11 @@
 # SchemJenny
 
-> 面向立创EDA专业版（LCEDA Pro）的原理图**体检 + 受控修正** Skill。
+> 面向立创EDA专业版（LCEDA Pro）的原理图**体检 + 受控修正 + 区域化编辑 + 网表驱动设计** Skill。
 > 看得懂、查得出、改得准、证得清：先找问题，只改该改的，再证明其余没被动过。
 
-SchemJenny 是一个可直接安装的 Agent Skill。它解析 `.eprj3` 工程，从文件重建网表，按三层规则检查原理图，并支持“AI 审查包 + 锚点校验”的语义审查闭环，以及默认 dry-run、带备份和回滚的受控修正。
+SchemJenny 是一个可直接安装的 Agent Skill。它解析 `.eprj3` 工程，从文件重建网表，按三层规则检查原理图，并支持“AI 审查包 + 锚点校验”的语义审查闭环，以及默认 dry-run、带备份和回滚的受控修正与区域化编辑。
 
-体检只读；修正只有显式 `--apply --yes` 才写入。
+体检只读；修正和编辑只有显式 `--apply --yes` 才写入。
 
 ## 能查什么
 
@@ -15,8 +15,11 @@ SchemJenny 是一个可直接安装的 Agent Skill。它解析 `.eprj3` 工程�
 | L1 电气常识 | 符合通用设计惯例吗 | 去耦、上拉、复位、LED、电源规则 | 启发式 warning |
 | L2 器件契约 | 符合这颗芯片的要求吗 | 器件知识卡（来自手册） | 按卡片可信度分级 |
 | AI 语义审查 | 有没有脚本表达不了的异常 | 审查包 + 锚点校验 | 候选问题，需人工确认 |
-| 功能分区 | 这组器件属于哪个功能块 | RECT 方框 + 框内 TEXT | 器件归组，不参与电气 |
+| 一级分区 | 图面上可见的大功能块 | RECT 方框 + 框内 TEXT | 器件归组，不参与电气 |
+| 二级分区 | 一级分区内的逻辑布局组 | 不画框；`layout_groups` | 只影响布局/阅读，不产生 RECT |
 | 受控修正 | 能不能安全地改 | 追加式覆盖 + 写后复验 | 目标问题消失且不新增 |
+| 区域化编辑 | 能不能在指定功能块内新建设计 | 区域约束 + 追加图元 + 结构复验 | 新图元落在区域内 |
+| 网表驱动设计 | AI 只给器件/网络，能不能自动画 | 布局/连线脚本 + 网表复验 | 电气连接与期望一致 |
 
 典型能力：
 
@@ -25,6 +28,7 @@ SchemJenny 是一个可直接安装的 Agent Skill。它解析 `.eprj3` 工程�
 - 检查去耦电容、I2C 上拉、RESET/BOOT、LED 限流、电源是否有源。
 - 按芯片手册检查 `SHDN`、`EN`、`NRST`、`BOOT0`、`VOUT` 电容、分压档位等器件契约。
 - 读取原理图里的 RECT 功能分区框，用框内 TEXT 作标签，按区域归组器件。
+- 在指定功能分区内放置元件、放导线、加文字，或新建一个功能分区做新设计。
 - 让 AI 只读结构化审查包，结论必须锚定真实位号/网名，编造内容会被拦截。
 - 对高置信问题生成修正计划；写入后复验，新增 error/warning 自动回滚。
 
@@ -66,6 +70,22 @@ python scripts/schfix.py <工程.eprj3> --apply --yes
 
 # 只执行某一项
 python scripts/schfix.py <工程.eprj3> --apply --yes --only fix-01
+
+# 区域化编辑/设计（默认 dry-run）
+python scripts/schemedit.py <工程.eprj3> --spec edit.json
+
+# 执行编辑
+python scripts/schemedit.py <工程.eprj3> --spec edit.json --apply --yes
+
+# 现有页放不下：新建图页并画第一个分区框
+# 12 脚 → S；21–50 脚 → M；>50 脚 → L
+python scripts/schpage.py <工程.eprj3> \
+  --title P2 --region "New block" --pins 12 --apply --yes
+
+# 网表驱动设计：AI 只写器件 + 网络，脚本负责摆放/连线
+python scripts/schdesign.py <工程.eprj3> --spec design.json
+python scripts/schdesign.py <工程.eprj3> --spec design.json --layout-only --apply --yes
+python scripts/schdesign.py <工程.eprj3> --spec design.json --apply --yes
 ```
 
 在 Agent 中调用时，建议给脚本绝对路径，例如：
@@ -131,6 +151,87 @@ AI 结论分三种结果：`accepted`（候选，需人工确认）、`rejected`
 
 详细操作类型与回滚条件见 [`references/fix-workflow.md`](references/fix-workflow.md)。
 
+## 区域化编辑/设计
+
+修改和新建设计都以功能分区（RECT 黑框）为单位。编辑走独立的 `schemedit.py`，默认 dry-run，输入是一份 JSON spec：
+
+```json
+{
+  "page": "Schematic1/P1",
+  "region": "Linear regulators",
+  "operations": [
+    {"op": "add_component", "template": "C5", "ref": "C30",
+     "value": "1uF", "x": 700, "y": 400},
+    {"op": "add_wire", "points": [[680, 400], [660, 400]], "net": "VOUT"},
+    {"op": "add_text", "text": "新增去耦", "x": 700, "y": 430}
+  ]
+}
+```
+
+支持：
+
+- `add_component`：克隆已有元件，放到目标分区；所有引脚必须在分区内。
+- `add_wire`：在分区内放水平/垂直导线，可带网名。
+- `add_text`：在分区内加文字。
+- `add_region`：新建功能分区框，可带标签；后续操作可按标签引用。
+
+写入仍然是追加记录；写后重新解析。结构性错误（重复位号、网络冲突、电源短路等）自动回滚；新器件暂时悬空属于设计进行中，会报告但不回滚。
+
+如果当前页的分区框已经放不下，用 `schpage.py` 新建一张图页：
+
+```bash
+python scripts/schpage.py <工程.eprj3> \
+  --title P2 --region "New block" --pins 12 --apply --yes
+```
+
+新页会复制源页的图纸/标题栏（SYMBOL + DEVICE + 图片 BLOB）和页面底板，并画第一个 `RECT` 外框；之后可以继续在同一页向下叠放更多分区框。
+
+分区框尺寸按引脚总数分档：
+
+| 档位 | 引脚总数 | 默认尺寸 |
+|---|---|---|
+| S | ≤20 | 240×180 |
+| M | 21–50 | 360×270 |
+| L | >50 | 480×360 |
+
+新页支持分区框、文字、跨页克隆元件和电源旗标（自动复制符号/封装子文档）。
+
+详细 spec 与限制见 [`references/edit-workflow.md`](references/edit-workflow.md)。
+
+## 网表驱动设计
+
+放置和布线不应该让 AI 逐条写坐标。这条分工参考了 yolopcb 的 `sch_build / sch_layout / label_connect`：AI 出电气意图，脚本做几何。`schdesign.py` 的输入只有器件和网络：
+
+```json
+{
+  "page": "Schematic1/P2",
+  "region": "LED Test",
+  "components": [
+    {"ref": "LED1", "template": "POWER"},
+    {"ref": "R101", "template": "R10", "value": "1k"}
+  ],
+  "nets": {
+    "3V3": ["R101.2"],
+    "GND": ["LED1.1"],
+    "LED1_A": ["LED1.2", "R101.1"]
+  }
+}
+```
+
+可选 `layout_groups` 把 MCU 拆成二级逻辑功能区（核心/晶振/复位/LED/排针/boost），只用于布局和阅读，不画可见框。
+
+脚本负责：
+
+- 按引脚总数检查 S/M/L 分区尺寸；
+- 克隆模板、跨页复制符号/封装；
+- 模式识别：去耦、晶振、LED 支路、上拉/下拉、排针、稳压器；
+- 引脚对齐布局（`scripts/schir/grouplayout.py`）：布局为布线服务，把「连接脚与伙伴脚同轴」当硬约束去摆。主芯片固定在分区中部偏上、排针贴边引脚朝内、芯片电源旗标先占槽；其余器件按 `layout_groups` 逐个放置，每放一个都枚举 `旋转 × 镜像 × 方向 × 间距`，让信号脚落在伙伴脚的出线方向上（0 折直连优先，其次 1 折 L 形，侧向出线允许但记代价）；代价 = 折弯 + 侧向出线 + 线长 + 重叠 + 越界 + 挡住直连 + 压别人引脚 + 与已规划连线交叉；锚点必须落在分区内（写入层按锚点校验归属）；无信号连接的器件最后排成一行贴在芯片下方；
+- 多候选 + 实际布线评分：`LAYOUT_GAP_PRESETS` 里每组间距都真跑一遍布线，按 `断网数 → 网名标签数 → 交叉数 → 折弯数 → 线长` 取最优；断网权重远高于其它项；
+- 混合布线 wire-first：先布信号、后放电源；二级分区内部尽量用导线，跨组的长连接（span >260）优先用网名；两脚信号网优先直连/L/Z，同轴被挡时向两侧绕行；三脚以上信号网走 trunk——「一条主干 + 每脚一条支线」，主干候选避开引脚出线通道，失败退 Prim 生成树，再失败才退回 stub + 网名；主干在每个分支落点处打断成顶点（连通性求解器只按顶点坐标并网，落在导线中段不算节点），导线也在同网引脚/同网交点处自动打断；导线只避开器件本体，不避开外扩占位框；电源脚只在很近时合并成小总线，其余就近放旗标；网名标签先严格再退宽松，stub 兜底路径同样过碰撞检查；
+- 写入后按“谁和谁连在一起”比对期望网表，网络拆开或短接就回滚。
+
+详细 schema、模式库与边界见 [`references/design-workflow.md`](references/design-workflow.md)。
+
 ## 器件知识卡
 
 L2 的检查条款来自 JSON 知识卡，放在 `scripts/schir/cards/`。遇到没见过的芯片：
@@ -160,11 +261,14 @@ python scripts/schcheck.py <工程.eprj3> --list-missing
 ## 边界
 
 - 只支持立创EDA专业版 `.eprj3` 工程，不支持 Altium / KiCad。
-- 体检只读；修正必须显式 `--apply --yes`，默认 dry-run。
-- 修正只覆盖当前已实现的两类操作，不承诺修完所有问题；写后仍建议在 EDA 中确认。
+- 体检只读；修正和编辑必须显式 `--apply --yes`，默认 dry-run。
+- 修正只覆盖当前已实现的两类操作；编辑只支持克隆已有元件、放线、文字、新建分区。
+- 编辑不支持移动/删除已有元件、自动布线、斜线导线、从零创建符号/封装、跨分区自动连线。
+- 网表驱动设计 v2 是 wire-first 混合布线：三脚以上信号网优先 trunk/生成树，仍走不通时才退回网名标签；多候选只在「连接脚间距」一个维度展开，交叉仍可能出现。
+- 新页支持分区框、文字、跨页克隆元件和电源旗标。
 - 只做原理图，不做 PCB、SI/PI、热设计或 EMC 仿真。
 - 没有知识卡的芯片只做 L0/L1，L2 会提示缺卡。
-- AI 只出候选问题，不替代确定性规则，也不替代人工评审；AI 候选不是修正输入。
+- AI 只出候选问题，不替代确定性规则，也不替代人工评审；AI 候选不是修正/编辑输入。
 
 ## 目录结构
 
@@ -175,12 +279,22 @@ LICENSE                      MIT
 scripts/
   schcheck.py                体检 CLI（只读）
   schfix.py                  修正 CLI（默认 dry-run）
-  schir/                     解析、IR、网表、语义、规则、知识卡、修正
+  schemedit.py               区域化编辑/设计 CLI（默认 dry-run）
+  schpage.py                 新建图页 CLI（默认 dry-run）
+  schdesign.py               网表驱动设计 CLI（默认 dry-run）
+  schsemantic.py             语义 IR + 布局意图 CLI（只读）
+  schlib.py                  设计阶段库解析（lcsc/query → resolved）
+  schplace.py                放置 CLI（消费 resolved，EDA API）
+  schir/                     解析、IR、网表、语义、规则、知识卡、修正、编辑、设计
     cards/                   内置器件知识卡
 references/
   device-cards.md            知识卡规范
   ai-review.md               审查包与锚点校验格式
   fix-workflow.md            受控修正、写入语义与回滚
+  edit-workflow.md           区域化编辑 spec、操作与限制
+  design-workflow.md         网表驱动设计 spec、布局/连线与复验
+  semantic-layer.md          电路语义层、布局意图与审核器
+  library-placement.md       从 EDA 综合库搜索/放置器件
 ```
 
 ## 设计取舍

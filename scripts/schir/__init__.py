@@ -16,7 +16,7 @@
 
 from .logdoc import DocBlock, Record, iter_records, load_records, reduce_records, split_documents
 from .project import PageRef, Project, UniversalSettings
-from .ir import Part, Pin, Region, SchematicIR, Wire, build_ir, transform_point
+from .ir import Part, Pin, Region, SchematicIR, Wire, build_ir, region_size_for_pins, transform_point
 from .conn import Netlist, compare, compare_partitions, solve
 
 __all__ = [
@@ -34,6 +34,7 @@ __all__ = [
     "SchematicIR",
     "Wire",
     "Region",
+    "region_size_for_pins",
     "build_ir",
     "transform_point",
     "Netlist",

@@ -134,3 +134,18 @@ class Project:
     def project_uuid(self) -> str | None:
         """源数据接口需要的 projectId（注意：不是索引里的任何字段，需由 EDA 提供）。"""
         return self.index.get("uuid") or self.index.get("project_uuid")
+
+    def duplicate_sheets(self) -> dict[str, list[str]]:
+        """索引里**同一标题**对应多个 uuid：title -> [uuid...]。
+
+        这种状态会让 EDA 客户端为"有名字但文件不存在"的条目补一张**同名空白页**，
+        表现为"重建图页后多出一张空白的同名页"。工具链不该把这种索引交出去，
+        写索引前应先用 ``writer.clean_index`` 对齐。
+        """
+        sheets = (self.index.get("profile") or {}).get("sheets") or {}
+        by_title: dict[str, list[str]] = {}
+        for uid, item in sheets.items():
+            title = str((item or {}).get("title") or "")
+            if title:
+                by_title.setdefault(title, []).append(uid)
+        return {t: uids for t, uids in by_title.items() if len(uids) > 1}

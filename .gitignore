@@ -29,6 +29,11 @@ Thumbs.db
 *.schemjenny.tmp
 
 # 本地打包产物
-dist/
+#
+# `dist/*` 而不是 `dist/`：后者会整体忽略目录，git 不再进入，
+# 下面的 `!` 例外就永远不生效。`dist/card-authoring/` 是**交付包源码**
+# （给另一个 agent 用的建卡工具），需要入库；zip 等打包输出仍忽略。
+dist/*
+!dist/card-authoring/
 
 push.bat

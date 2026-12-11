@@ -1,0 +1,1324 @@
+"""SchemJenny — 区域约束的原理图编辑/设计
+
+与 `fix.py` 的区别：
+
+* `fix.py` 修的是**已有问题**，要求“目标问题消失且不新增 error/warning”。
+* `edit.py` 做的是**新增/改动设计**，允许新器件暂时悬空，因此只拦截结构性错误
+  （重复位号、网络冲突、电源短路、引脚落在导线中段等），其余作为“设计进行中”
+  的新问题报告，不自动回滚。
+
+所有操作都以功能分区（RECT）为单位：
+
+* 新增器件：必须落在目标分区内，且所有引脚都在分区内。
+* 新增导线：所有折点都在分区内，线段必须水平或垂直。
+* 新增文字：锚点在分区内。
+* 新增分区：新建 RECT，可带 TEXT 标签；默认不允许与已有分区重叠。
+
+写入仍然只追加记录，不改既有记录；写入前备份，写后重解析验证。
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import shutil
+from dataclasses import dataclass, field
+from typing import Any, Iterable
+
+from .checks.l0 import Issue
+from .conn import solve
+from .fix import check_project
+from .ir import Region, SchematicIR, build_ir, region_size_for_pins, transform_point
+from .project import Project
+from .writer import (
+    PageContext,
+    append_page_lines,
+    delete_line,
+    import_document_blocks,
+    load_page_context,
+    new_id,
+    record_line,
+)
+
+
+FATAL_NEW_RULES = {
+    "L0.DUP_DESIGNATOR",
+    "L0.NO_DESIGNATOR",
+    "L0.NET_CONFLICT",
+    "L0.POWER_SHORT",
+    "L0.NC_CONNECTED",
+    "L0.PIN_ON_SEGMENT",
+}
+
+# 新分区默认布局区：与现有图纸的绘图区一致；右下留出标题栏/边距
+PAGE_BOUNDS = (10.0, 225.0, 1160.0, 815.0)
+REGION_GAP = 20.0
+
+
+@dataclass
+class DocImport:
+    source_page: str
+    uuids: list[str] = field(default_factory=list)
+
+
+@dataclass
+class EditOperation:
+    kind: str
+    summary: str
+    page: str
+    region: str = ""
+    data: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "op": self.kind,
+            "summary": self.summary,
+            "page": self.page,
+            "region": self.region,
+            "data": self.data,
+        }
+
+
+@dataclass
+class EditPlan:
+    project: Project
+    page: str
+    region: str
+    operations: list[EditOperation] = field(default_factory=list)
+    records: list[str] = field(default_factory=list)
+    doc_imports: list[DocImport] = field(default_factory=list)
+    expected_refs: list[str] = field(default_factory=list)
+    expected_ref_regions: dict[str, str] = field(default_factory=dict)
+    expected_region_ids: list[str] = field(default_factory=list)
+    expected_region_labels: list[str] = field(default_factory=list)
+    expected_nets: list[str] = field(default_factory=list)
+    expected_flags: list[dict[str, Any]] = field(default_factory=list)
+    #: 被移动器件的新位姿：ref -> {"x","y","rotation","mirror","page"}
+    expected_moves: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: 被删除导线（WIRE 记录 id），写后必须从 IR 里消失
+    expected_wire_deletes: list[str] = field(default_factory=list)
+    #: 被删除器件/旗标（COMPONENT 记录 id），写后必须从 IR 里消失
+    expected_component_deletes: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not self.errors
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": "schemjenny.edit_plan/1",
+            "project": self.project.name,
+            "page": self.page,
+            "region": self.region,
+            "ok": self.ok,
+            "operations": [o.to_dict() for o in self.operations],
+            "expected": {
+                "refs": self.expected_refs,
+                "regions": self.expected_region_ids,
+                "nets": self.expected_nets,
+                "flags": self.expected_flags,
+            },
+            "warnings": self.warnings,
+            "errors": self.errors,
+        }
+
+
+@dataclass
+class EditResult:
+    ok: bool
+    backup: str = ""
+    new_issues: list[str] = field(default_factory=list)
+    fatal: list[str] = field(default_factory=list)
+    error: str = ""
+
+
+# ---------------------------------------------------------------------------
+# 规划
+# ---------------------------------------------------------------------------
+
+
+def plan_edits(project: Project, spec: dict[str, Any]) -> EditPlan:
+    ir = build_ir(project)
+    page_key = str(spec.get("page") or "")
+    default_region = str(spec.get("region") or "")
+    raw_ops = spec.get("operations")
+    plan = EditPlan(project=project, page=page_key, region=default_region)
+
+    if not isinstance(raw_ops, list) or not raw_ops:
+        plan.errors.append("spec.operations 必须是非空数组")
+        return plan
+
+    # 推断图页：显式 page > region 所在页 > 唯一页
+    if not page_key and default_region:
+        matches = [r for r in ir.regions if _region_matches(r, default_region)]
+        if len(matches) == 1:
+            page_key = matches[0].page
+        elif len(matches) > 1:
+            plan.errors.append(f"分区名 {default_region!r} 在多个图页出现，请显式指定 page")
+        else:
+            plan.errors.append(f"找不到分区：{default_region!r}")
+    if not page_key:
+        if len(project.pages) == 1:
+            page_key = project.pages[0].key
+        else:
+            plan.errors.append("无法推断图页，请显式指定 page")
+    if plan.errors:
+        return plan
+    plan.page = page_key
+    page = next((p for p in project.pages if p.key == page_key), None)
+    if page is None:
+        plan.errors.append(f"找不到图页：{page_key}")
+        return plan
+    ctx = load_page_context(project, page_key)
+    if ctx is None:
+        plan.errors.append(f"找不到 SCH_PAGE 块：{page_key}")
+        return plan
+
+    regions = [r for r in ir.regions if r.page == page_key]
+    pending_regions: list[Region] = []
+    zbase = _next_z(ctx)
+    ticket = ctx.max_ticket + 1
+    records: list[str] = []
+    #: 本批操作里已被 clear_region 清空的分区 id。
+    #: 后续 add_component 遇到这些分区里的同名位号时应当放行——
+    #: 那个同名器件已经在本批里被删掉了，再 add 是重建的正常形态。
+    cleared_regions: set[str] = set()
+
+    for idx, raw in enumerate(raw_ops, start=1):
+        if not isinstance(raw, dict):
+            plan.errors.append(f"operations[{idx}] 不是对象")
+            continue
+        kind = str(raw.get("op") or raw.get("kind") or "").strip()
+        region_ref = str(raw.get("region") or default_region or "").strip()
+
+        if kind == "add_region":
+            region, recs, zbase = _plan_add_region(
+                page_key, raw, regions + pending_regions, zbase, ticket, idx, plan
+            )
+            if region:
+                pending_regions.append(region)
+                plan.expected_region_ids.append(region.id)
+                plan.expected_region_labels.append(region.label)
+                plan.region = plan.region or region.label or region.id
+            records.extend(recs)
+            if region:
+                plan.operations.append(
+                    EditOperation(
+                        kind=kind,
+                        summary=f"新建分区 {region.label or region.id} "
+                                f"({region.x1:g},{region.y1:g})-({region.x2:g},{region.y2:g})",
+                        page=page_key,
+                        region=region.label or region.id,
+                        data={"bbox": [region.x1, region.y1, region.x2, region.y2]},
+                    )
+                )
+            continue
+
+        # 删除导线不需要分区：wire id 在本页内唯一，而且被删的线可能跨分区
+        # （旧布线留下的长线），强行要求 region 只会逼用户编造一个。
+        if kind == "delete_wire":
+            wire_id = str(raw.get("wire") or raw.get("id") or "").strip()
+            recs, err = _plan_delete_wire(ctx, wire_id, ticket, idx)
+            if err:
+                plan.errors.append(err)
+                continue
+            records.extend(recs)
+            plan.expected_wire_deletes.append(wire_id)
+            plan.operations.append(
+                EditOperation(
+                    kind=kind,
+                    summary=f"删除导线 {wire_id}",
+                    page=page_key,
+                    region="",
+                    data={"wire": wire_id},
+                )
+            )
+            continue
+
+        if kind == "delete_component":
+            recs, cid, err = _plan_delete_component(ctx, ir, raw, ticket, idx)
+            if err:
+                plan.errors.append(err)
+                continue
+            records.extend(recs)
+            plan.expected_component_deletes.append(cid)
+            plan.operations.append(
+                EditOperation(
+                    kind=kind,
+                    summary=f"删除器件 {cid}",
+                    page=page_key,
+                    region="",
+                    data={"id": cid, "ref": raw.get("ref")},
+                )
+            )
+            continue
+
+        if kind == "move_component":
+            recs, ref, err = _plan_move_component(
+                ctx, ir, raw, region_ref, ticket, idx
+            )
+            if err:
+                plan.errors.append(err)
+                continue
+            records.extend(recs)
+            plan.expected_moves[ref] = {
+                "x": float(raw.get("x")), "y": float(raw.get("y")),
+                "rotation": float(raw.get("rotation") or 0),
+                "mirror": bool(raw.get("mirror")),
+                "page": page_key,
+            }
+            plan.operations.append(
+                EditOperation(
+                    kind=kind,
+                    summary=f"移动 {ref} 到 ({float(raw.get('x')):g},{float(raw.get('y')):g}) "
+                            f"rot={float(raw.get('rotation') or 0):g}",
+                    page=page_key,
+                    region=region_ref,
+                    data={k: raw.get(k) for k in ("ref", "x", "y", "rotation", "mirror")},
+                )
+            )
+            continue
+
+        if not region_ref:
+            plan.errors.append(f"operations[{idx}] 缺少 region")
+            continue
+        region = _resolve_region(regions + pending_regions, region_ref, page_key)
+        if region is None:
+            plan.errors.append(f"operations[{idx}] 找不到分区：{region_ref!r}")
+            continue
+
+        if kind == "clear_region":
+            recs, parts_gone, ids_gone, wires_gone, skipped, _err = _plan_clear_region(
+                ctx, ir, region, raw, ticket, idx
+            )
+            ticket += len(recs)
+            records.extend(recs)
+            plan.expected_component_deletes.extend(ids_gone)
+            plan.expected_wire_deletes.extend(wires_gone)
+            for wid in skipped:
+                plan.warnings.append(
+                    f"分区 {region.label or region.id}：导线 {wid} 有顶点越界，"
+                    "可能是跨区连线，已跳过（请手工确认）"
+                )
+            plan.operations.append(
+                EditOperation(
+                    kind=kind,
+                    summary=f"清空分区 {region.label or region.id}："
+                            f"{len(parts_gone)} 器件、{len(wires_gone)} 线",
+                    page=page_key,
+                    region=region.label or region.id,
+                    data={"parts": parts_gone, "wires": wires_gone,
+                          "skipped_wires": skipped},
+                )
+            )
+            cleared_regions.add(region.id)
+            continue
+
+        if kind == "add_component":
+            # 该分区在这一批里先被 clear_region 清空过 → 同名位号可以重建
+            if region.id in cleared_regions:
+                raw = {**raw, "_region_cleared_before": True}
+            recs, ref, err = _plan_add_component(
+                project, ctx, ir, raw, region, zbase, ticket, idx, plan
+            )
+            if err:
+                plan.errors.append(err)
+                continue
+            if ref in plan.expected_refs:
+                plan.errors.append(f"operations[{idx}] 同一批操作里位号重复：{ref}")
+                continue
+            records.extend(recs)
+            plan.expected_refs.append(ref)
+            plan.expected_ref_regions[ref] = region.id
+            plan.operations.append(
+                EditOperation(
+                    kind=kind,
+                    summary=f"放置 {ref}（模板 {raw.get('template')}）到 {region.label or region.id}",
+                    page=page_key,
+                    region=region.label or region.id,
+                    data={
+                        "ref": ref,
+                        "template": raw.get("template"),
+                        "value": raw.get("value"),
+                        "x": raw.get("x"),
+                        "y": raw.get("y"),
+                    },
+                )
+            )
+            continue
+
+        if kind == "add_flag":
+            recs, net, x, y, err = _plan_add_flag(
+                project, ctx, ir, raw, region, zbase, ticket, idx, plan
+            )
+            if err:
+                plan.errors.append(err)
+                continue
+            records.extend(recs)
+            plan.expected_flags.append({"net": net, "x": x, "y": y})
+            plan.operations.append(
+                EditOperation(
+                    kind=kind,
+                    summary=f"在 {region.label or region.id} 放电源旗标 {net}",
+                    page=page_key,
+                    region=region.label or region.id,
+                    data={"template": raw.get("template"), "net": net, "x": x, "y": y},
+                )
+            )
+            continue
+
+        if kind == "add_wire":
+            recs, net, err = _plan_add_wire(raw, region, zbase, ticket, idx)
+            if err:
+                plan.errors.append(err)
+                continue
+            records.extend(recs)
+            if net:
+                plan.expected_nets.append(net)
+            plan.operations.append(
+                EditOperation(
+                    kind=kind,
+                    summary=f"在 {region.label or region.id} 放导线"
+                            + (f"（网络 {net}）" if net else ""),
+                    page=page_key,
+                    region=region.label or region.id,
+                    data={"points": raw.get("points"), "net": net},
+                )
+            )
+            continue
+
+        if kind == "add_text":
+            rec, err = _plan_add_text(raw, region, zbase, ticket, idx)
+            if err:
+                plan.errors.append(err)
+                continue
+            records.append(rec)
+            plan.operations.append(
+                EditOperation(
+                    kind=kind,
+                    summary=f"在 {region.label or region.id} 加文字：{raw.get('text')!r}",
+                    page=page_key,
+                    region=region.label or region.id,
+                    data={"text": raw.get("text"), "x": raw.get("x"), "y": raw.get("y")},
+                )
+            )
+            continue
+
+        if kind == "move_component":
+            recs, ref, err = _plan_move_component(
+                ctx, ir, raw, region, ticket, idx
+            )
+            if err:
+                plan.errors.append(err)
+                continue
+            records.extend(recs)
+            plan.expected_moves[ref] = {
+                "x": float(raw.get("x")), "y": float(raw.get("y")),
+                "rotation": float(raw.get("rotation") or 0),
+                "mirror": bool(raw.get("mirror")),
+                "page": region.page,
+            }
+            plan.operations.append(
+                EditOperation(
+                    kind=kind,
+                    summary=f"移动 {ref} 到 ({float(raw.get('x')):g},{float(raw.get('y')):g}) "
+                            f"rot={float(raw.get('rotation') or 0):g}",
+                    page=page_key,
+                    region=region.label or region.id,
+                    data={k: raw.get(k) for k in ("ref", "x", "y", "rotation", "mirror")},
+                )
+            )
+            continue
+
+        plan.errors.append(f"operations[{idx}] 未知操作：{kind!r}")
+
+    plan.records = records
+    return plan
+
+
+def _region_matches(region: Region, ref: str) -> bool:
+    return ref in (region.id, region.label)
+
+
+def _resolve_region(regions: Iterable[Region], ref: str, page: str) -> Region | None:
+    candidates = [r for r in regions if r.page == page and _region_matches(r, ref)]
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
+def _next_z(ctx: PageContext) -> int:
+    z = 0
+    for payload in ctx.state.values():
+        if isinstance(payload, dict):
+            try:
+                z = max(z, int(payload.get("zIndex") or 0))
+            except (TypeError, ValueError):
+                pass
+    return z + 1
+
+
+def _bbox(raw: Any) -> tuple[float, float, float, float] | None:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        return None
+    try:
+        x1, y1, x2, y2 = (float(v) for v in raw)
+    except (TypeError, ValueError):
+        return None
+    xa, xb = sorted((x1, x2))
+    ya, yb = sorted((y1, y2))
+    if xa == xb or ya == yb:
+        return None
+    return xa, ya, xb, yb
+
+
+def _overlap(a: Region, x1: float, y1: float, x2: float, y2: float) -> bool:
+    return x1 < a.x2 and x2 > a.x1 and y1 < a.y2 and y2 > a.y1
+
+
+def _find_free_position(
+    regions: list[Region],
+    width: float,
+    height: float,
+    bounds: tuple[float, float, float, float] = PAGE_BOUNDS,
+    gap: float = REGION_GAP,
+) -> tuple[float, float] | None:
+    """按“先向下叠、再向右排”的顺序找一个不重叠的位置。"""
+    bx1, by1, bx2, by2 = bounds
+    candidates: list[tuple[float, float]] = [(bx1, by1)]
+    for region in sorted(regions, key=lambda r: (r.y1, r.x1)):
+        candidates.append((region.x1, region.y2 + gap))
+        candidates.append((region.x2 + gap, region.y1))
+    seen: set[tuple[float, float]] = set()
+    for x, y in candidates:
+        if (x, y) in seen:
+            continue
+        seen.add((x, y))
+        if x < bx1 or y < by1 or x + width > bx2 or y + height > by2:
+            continue
+        if any(_overlap(r, x, y, x + width, y + height) for r in regions):
+            continue
+        return x, y
+    return None
+
+
+def _plan_add_region(
+    page: str,
+    raw: dict[str, Any],
+    existing: list[Region],
+    zbase: int,
+    ticket: int,
+    idx: int,
+    plan: EditPlan,
+) -> tuple[Region | None, list[str], int]:
+    bbox = _bbox(raw.get("bbox"))
+    tier = ""
+    if bbox is None:
+        if "pins" not in raw and "pinCount" not in raw:
+            plan.errors.append(
+                f"operations[{idx}] add_region 需要 bbox，或给 pins 让系统按 S/M/L 规划尺寸"
+            )
+            return None, [], zbase
+        try:
+            pins = int(raw.get("pins", raw.get("pinCount")))
+        except (TypeError, ValueError):
+            plan.errors.append(f"operations[{idx}] pins 必须是整数")
+            return None, [], zbase
+        tier, width, height = region_size_for_pins(pins)
+        position = raw.get("position") or raw.get("at")
+        if isinstance(position, (list, tuple)) and len(position) == 2:
+            try:
+                px, py = float(position[0]), float(position[1])
+            except (TypeError, ValueError):
+                plan.errors.append(f"operations[{idx}] position 必须是 [x,y]")
+                return None, [], zbase
+        else:
+            found = _find_free_position(existing, width, height)
+            if found is None:
+                plan.errors.append(
+                    f"operations[{idx}] 当前页放不下 {tier} 分区框（{width:g}×{height:g}）；"
+                    f"请用 schpage.py --pins {pins} 新建图页"
+                )
+                return None, [], zbase
+            px, py = found
+        bbox = (px, py, px + width, py + height)
+    x1, y1, x2, y2 = bbox
+    if any(_overlap(r, x1, y1, x2, y2) for r in existing):
+        if not raw.get("allow_overlap"):
+            plan.errors.append(f"operations[{idx}] 新分区与已有分区重叠；如确需嵌套请加 allow_overlap=true")
+            return None, [], zbase
+    label = str(raw.get("label") or "").strip()
+    rid = new_id(f"{page}:region:{label}:{x1}:{y1}:{x2}:{y2}:{idx}")
+    region = Region(id=rid, page=page, x1=x1, y1=y1, x2=x2, y2=y2, label=label)
+    payload = {
+        "radiusX": 0, "radiusY": 0,
+        "dotX1": x1, "dotX2": x2, "dotY1": y2, "dotY2": y1,
+        "strokeColor": None, "strokeStyle": None, "fillColor": None,
+        "strokeWidth": None, "fillStyle": None, "rotation": 0,
+        "text": {"x": 0, "y": 0, "align": None, "zIndex": None, "locked": None,
+                 "groupId": None, "fillColor": None, "strikeout": None,
+                 "color": None, "rotation": 0},
+        "zIndex": zbase,
+        "locked": False,
+        "yAxisDirection": "up",
+    }
+    recs = [record_line("RECT", ticket, rid, payload)]
+    zbase += 1
+    if label:
+        recs.append(_text_record(page, ticket, label, x1 + 5, y2 - 5, zbase, idx))
+        zbase += 1
+    return region, recs, zbase
+
+
+def _plan_add_component(
+    project: Project,
+    ctx: PageContext,
+    ir: SchematicIR,
+    raw: dict[str, Any],
+    region: Region,
+    zbase: int,
+    ticket: int,
+    idx: int,
+    plan: EditPlan,
+) -> tuple[list[str], str, str | None]:
+    template_ref = str(raw.get("template") or "").strip()
+    template = ir.part_by_ref(template_ref)
+    if template is None or not template.is_real:
+        return [], "", f"operations[{idx}] 找不到元件模板：{template_ref!r}"
+    if not template.pins:
+        return [], "", f"operations[{idx}] 模板 {template_ref} 没有引脚，不能克隆"
+
+    src_ctx = ctx
+    if template.page != region.page:
+        src_ctx = load_page_context(project, template.page)
+        if src_ctx is None:
+            return [], "", f"operations[{idx}] 找不到模板所在图页：{template.page}"
+        uuids = _component_doc_uuids(src_ctx, template)
+        if not uuids:
+            return [], "", f"operations[{idx}] 模板 {template_ref} 没有可复制的符号/封装文档"
+        plan.doc_imports.append(DocImport(source_page=template.page, uuids=uuids))
+
+    try:
+        x = float(raw.get("x"))
+        y = float(raw.get("y"))
+    except (TypeError, ValueError):
+        return [], "", f"operations[{idx}] add_component 需要数值 x/y"
+    if not region.contains(x, y):
+        return [], "", (
+            f"operations[{idx}] 元件锚点 ({x:g},{y:g}) 在分区外"
+            f"（不在 {region.label or region.id} 内）"
+        )
+    rotation = float(raw.get("rotation", template.rotation) or 0)
+    mirror = bool(raw.get("mirror", template.mirror))
+    value = raw.get("value")
+    if value is None:
+        value = template.value
+
+    ref = str(raw.get("ref") or "").strip() or _next_ref(ir, template_ref)
+    # 同一批操作里**先前已有 clear_region 清空了这个分区**时，同名器件会被删掉，
+    # 再 add 是合法的（这是 rebuild 的常规形态）。判据看的是"位号当前是否真的
+    # 还会存在"，而不是"IR 里有没有"——IR 反映的是写入前的状态。
+    cleared_before = bool(raw.get("_region_cleared_before"))
+    if ir.part_by_ref(ref) and not cleared_before:
+        return [], "", f"operations[{idx}] 位号已存在：{ref}"
+
+    # 所有引脚必须落在目标分区内
+    for pin in template.pins:
+        dx, dy = _local_offset(template, pin)
+        rx, ry = transform_point(dx, dy, 0, 0, rotation, mirror)
+        px, py = x + rx, y + ry
+        if not region.contains(px, py):
+            return [], "", (
+                f"operations[{idx}] {ref}.{pin.number} 落在分区外："
+                f"({px:g},{py:g}) 不在 {region.label or region.id}"
+            )
+
+    component = src_ctx.state.get(("COMPONENT", template.primitive_id))
+    if not isinstance(component, dict):
+        return [], "", f"operations[{idx}] 找不到模板 COMPONENT 记录"
+
+    new_comp_id = new_id(f"{region.page}:{ref}:component")
+    if any(ident == new_comp_id for _typ, ident in ctx.state) and not cleared_before:
+        # id 由 page:ref 推导（刻意的：同 seed 同 id，便于重放）。
+        # 但若这批里先 clear_region 删掉了同名器件，那个 id 的文件记录已被
+        # 置空，重新用同一个 id 写回去正是"重建"该器件，不算冲突。
+        return [], "", f"operations[{idx}] 生成 id 冲突：{new_comp_id}"
+
+    comp_payload = dict(component)
+    comp_payload["x"] = x
+    comp_payload["y"] = y
+    comp_payload["rotation"] = rotation
+    comp_payload["isMirror"] = mirror
+    comp_payload["zIndex"] = zbase
+    if "locked" in comp_payload:
+        comp_payload["locked"] = False
+    recs = [record_line("COMPONENT", ticket, new_comp_id, comp_payload)]
+
+    for (typ, ident), payload in src_ctx.state.items():
+        if not isinstance(payload, dict) or payload.get("parentId") != template.primitive_id:
+            continue
+        child = dict(payload)
+        child["parentId"] = new_comp_id
+        if child.get("x") is not None and child.get("y") is not None:
+            dx, dy = _local_xy(template, float(child["x"]), float(child["y"]))
+            rx, ry = transform_point(dx, dy, 0, 0, rotation, mirror)
+            child["x"] = x + rx
+            child["y"] = y + ry
+        key = str(child.get("key") or "")
+        if key == "Designator":
+            child["value"] = ref
+        elif key == "Unique ID":
+            child["value"] = new_comp_id[:8]
+        elif key == "Value":
+            child["value"] = value
+        elif key == "Name":
+            old = child.get("value")
+            if isinstance(old, str) and old and not old.startswith("={") and value:
+                child["value"] = value
+        new_child_id = new_id(f"{region.page}:{ref}:{typ}:{ident}")
+        recs.append(record_line(typ, ticket, new_child_id, child))
+    return recs, ref, None
+
+
+def _plan_move_component(
+    ctx: PageContext,
+    ir: SchematicIR,
+    raw: dict[str, Any],
+    region_ref: str,
+    ticket: int,
+    idx: int,
+) -> tuple[list[str], str, str | None]:
+    """把已存在的器件搬到新位姿（追加 COMPONENT 覆盖，同 id 更大 ticket）。
+
+    两件事一起做，缺一不可：
+
+    1. **重写 COMPONENT**（新 x/y/rotation/isMirror）；
+    2. **删掉原本接在该器件引脚上的导线**。
+
+    第 2 点不是可选项：器件一走，旧导线的端点还停在旧坐标，成为孤立线段，
+    器件的新引脚又正好压在别的线上——L0 会报 `ORPHAN_PART` + `PIN_ON_SEGMENT`，
+    而 `PIN_ON_SEGMENT` 是致命规则（导线从中段穿过不算连通），写入会整体回滚。
+
+    Designator / Name 这些 ATTR 带**绝对坐标**，必须跟着变换，
+    否则器件动了、文字留在原地。
+    """
+    ref = str(raw.get("ref") or "").strip()
+    part = ir.part_by_ref(ref)
+    if part is None or not part.is_real:
+        return [], "", f"operations[{idx}] 找不到已放置器件 {ref!r}"
+    if part.page != ctx.page.key:
+        return [], "", (
+            f"operations[{idx}] {ref} 在 {part.page}，不在目标图页 {ctx.page.key}"
+        )
+    try:
+        x = float(raw.get("x"))
+        y = float(raw.get("y"))
+    except (TypeError, ValueError):
+        return [], "", f"operations[{idx}] move_component 需要数值 x/y"
+    rotation = float(raw.get("rotation", part.rotation) or 0)
+    mirror = bool(raw.get("mirror", part.mirror))
+
+    region = None
+    if region_ref:
+        region = next((r for r in ir.regions
+                       if r.page == ctx.page.key and _region_matches(r, region_ref)), None)
+        if region is None:
+            return [], "", f"operations[{idx}] 找不到分区：{region_ref!r}"
+        if not region.contains(x, y):
+            return [], "", (
+                f"operations[{idx}] {ref} 新锚点 ({x:g},{y:g}) 在分区外"
+                f"（不在 {region.label or region.id} 内）"
+            )
+        for pin in part.pins:
+            dx, dy = _local_offset(part, pin)
+            rx, ry = transform_point(dx, dy, 0, 0, rotation, mirror)
+            px, py = x + rx, y + ry
+            if not region.contains(px, py):
+                return [], "", (
+                    f"operations[{idx}] 移动后 {ref}.{pin.number} 落在分区外："
+                    f"({px:g},{py:g}) 不在 {region.label or region.id}"
+                )
+
+    component = ctx.state.get(("COMPONENT", part.primitive_id))
+    if not isinstance(component, dict):
+        return [], "", f"operations[{idx}] 找不到 {ref} 的 COMPONENT 记录"
+
+    comp_payload = dict(component)
+    comp_payload["x"] = x
+    comp_payload["y"] = y
+    comp_payload["rotation"] = rotation
+    comp_payload["isMirror"] = mirror
+    recs = [record_line("COMPONENT", ticket, part.primitive_id, comp_payload)]
+
+    delta = rotation - float(part.rotation or 0)
+    for (typ, ident), payload in ctx.state.items():
+        if not isinstance(payload, dict) or payload.get("parentId") != part.primitive_id:
+            continue
+        if payload.get("x") is None or payload.get("y") is None:
+            continue
+        # ATTR 的 x/y 是绝对坐标：先逆变换到符号局部，再按新位姿正变换
+        lx, ly = _local_xy(part, float(payload["x"]), float(payload["y"]))
+        rx, ry = transform_point(lx, ly, 0, 0, rotation, mirror)
+        child = dict(payload)
+        child["x"] = x + rx
+        child["y"] = y + ry
+        if child.get("rotation") is not None and abs(delta) > 1e-9:
+            child["rotation"] = (float(child["rotation"]) + delta) % 360.0
+        recs.append(record_line(typ, ticket, ident, child))
+
+    # 删掉原本接在该器件引脚上的导线（同一次写入里，ticket 递增保证删除生效）
+    pin_xy = {(round(p.x, 3), round(p.y, 3)) for p in part.pins}
+    for wire in ir.wires:
+        if wire.page != ctx.page.key:
+            continue
+        touched = {(round(vx, 3), round(vy, 3)) for vx, vy in wire.vertices} & pin_xy
+        if not touched:
+            continue
+        ticket += 1
+        recs.append(delete_line("WIRE", ticket, wire.id))
+        for (typ, ident), payload in ctx.state.items():
+            if not isinstance(payload, dict) or not ident:
+                continue
+            if typ == "LINE" and payload.get("lineGroup") == wire.id:
+                ticket += 1
+                recs.append(delete_line(typ, ticket, ident))
+            elif typ == "ATTR" and payload.get("parentId") == wire.id:
+                ticket += 1
+                recs.append(delete_line(typ, ticket, ident))
+    return recs, ref, None
+
+
+def _plan_delete_wire(
+    ctx: PageContext,
+    wire_id: str,
+    ticket: int,
+    idx: int,
+) -> tuple[list[str], str | None]:
+    """删除一根导线：WIRE 本体 + 它的 LINE 线段 + 挂在它上面的 ATTR。
+
+    IR 只按 WIRE 记录装配导线（LINE 靠 `lineGroup` 归属），所以只删 WIRE 也能
+    让导线从网表里消失。但文件里会留下孤立的 LINE / ATTR 垃圾，额定重跑会一直
+    累积——一并删除，让日志保持干净。
+    """
+    if not wire_id:
+        return [], f"operations[{idx}] delete_wire 需要 wire id"
+    wire = ctx.state.get(("WIRE", wire_id))
+    if not isinstance(wire, dict):
+        return [], f"operations[{idx}] 找不到导线 {wire_id!r}"
+
+    recs = [delete_line("WIRE", ticket, wire_id)]
+    for (typ, ident), payload in ctx.state.items():
+        if not isinstance(payload, dict) or not ident:
+            continue
+        if typ == "LINE" and payload.get("lineGroup") == wire_id:
+            recs.append(delete_line(typ, ticket, ident))
+        elif typ == "ATTR" and payload.get("parentId") == wire_id:
+            recs.append(delete_line(typ, ticket, ident))
+    return recs, None
+
+
+def _plan_clear_region(
+    ctx: PageContext,
+    ir: SchematicIR,
+    region: Region,
+    raw: dict[str, Any],
+    ticket: int,
+    idx: int,
+) -> tuple[list[str], list[str], list[str], list[str], list[str], str | None]:
+    """清空一个一级分区：删掉区内全部器件、导线、旗标。
+
+    这是 ``template`` 模式**分区级重建**的前置步骤。没有它只能整页重建：
+    `add_component` 遇到同页同名器件会报「位号重复」，而手工列 ref 删除
+    漏一个就前功尽弃（实测漏了 C301 就直接失败）。
+
+    删除判据：
+
+    * **器件**：锚点在分区内。真实器件需要 ``force`` 语义，这里内部代劳
+      （既然明确要求清空这个分区，就是授权删除区内的东西）。
+    * **导线**：**全部顶点**都在分区内才删。只要有一个顶点越界就跳过并记 warning
+      ——那条线连着区外的电路，删了会把隔壁弄断。
+    * **旗标**：锚点在分区内即删（旗标只承载网名，布线器会按新位置重放）。
+
+    ``keep_refs`` 可以点名保护某些位号（例如重建完要复用的模板实例）。
+    """
+    keep = {str(r) for r in (raw.get("keep_refs") or [])}
+    recs: list[str] = []
+    dropped_parts: list[str] = []
+    dropped_ids: list[str] = []
+    dropped_wires: list[str] = []
+    skipped_wires: list[str] = []
+
+    def in_region(x: float, y: float) -> bool:
+        return region.contains(x, y)
+
+    # ---- 导线：全顶点在区内才动
+    for wire in ir.wires:
+        if wire.page != ctx.page.key:
+            continue
+        if not all(in_region(vx, vy) for vx, vy in wire.vertices):
+            if any(in_region(vx, vy) for vx, vy in wire.vertices):
+                skipped_wires.append(wire.id)
+            continue
+        wire_recs, err = _plan_delete_wire(ctx, wire.id, ticket, idx)
+        if err:
+            continue
+        ticket += len(wire_recs)
+        recs.extend(wire_recs)
+        dropped_wires.append(wire.id)
+
+    # ---- 器件与旗标
+    for part in list(ir.parts):
+        if part.page != ctx.page.key:
+            continue
+        if not part.is_real and not part.is_flag:
+            continue          # 图框/图页符号不动
+        if not in_region(part.x, part.y):
+            continue
+        if part.ref and part.ref in keep:
+            continue
+        target = {"ref": part.ref} if part.ref else {"id": part.primitive_id}
+        target["force"] = True
+        part_recs, cid, err = _plan_delete_component(ctx, ir, target, ticket, idx)
+        if err or not cid:
+            continue
+        ticket += len(part_recs)
+        recs.extend(part_recs)
+        dropped_parts.append(part.ref or cid)
+        dropped_ids.append(cid)
+
+    return recs, dropped_parts, dropped_ids, dropped_wires, skipped_wires, None
+
+
+def _plan_delete_component(
+    ctx: PageContext,
+    ir: SchematicIR,
+    raw: dict[str, Any],
+    ticket: int,
+    idx: int,
+) -> tuple[list[str], str, str | None]:
+    """删除一个器件（或电源旗标）：COMPONENT + 它的全部 ATTR 子记录。
+
+    主要用途是 ``existing`` 模式清理**旧电源旗标**：器件重排后，按旧坐标放的
+    旗标会变成一堆孤立符号浮在空白处。旗标只承载网名，删掉后布线器会重新放。
+
+    只允许删**旗标**和显式指定 ``ref`` 的器件——无条件删器件太危险，
+    必须写清楚删谁。
+    """
+    ref = str(raw.get("ref") or "").strip()
+    cid = str(raw.get("id") or raw.get("component") or "").strip()
+
+    target = None
+    if cid:
+        target = next((p for p in ir.parts if p.primitive_id == cid), None)
+    elif ref:
+        target = ir.part_by_ref(ref)
+    if target is None:
+        return [], "", f"operations[{idx}] 找不到要删除的器件（ref={ref!r} id={cid!r}）"
+    if target.page != ctx.page.key:
+        return [], "", f"operations[{idx}] {ref or cid} 不在目标图页 {ctx.page.key}"
+    if not target.is_flag and not raw.get("force"):
+        return [], "", (
+            f"operations[{idx}] {target.ref} 是真器件，删除需要显式 force: true；"
+            "只有电源旗标能默认删除"
+        )
+
+    component = ctx.state.get(("COMPONENT", target.primitive_id))
+    if not isinstance(component, dict):
+        return [], "", f"operations[{idx}] 找不到 COMPONENT 记录：{target.primitive_id}"
+
+    recs = [delete_line("COMPONENT", ticket, target.primitive_id)]
+    for (typ, ident), payload in ctx.state.items():
+        if not isinstance(payload, dict) or not ident:
+            continue
+        if typ == "ATTR" and payload.get("parentId") == target.primitive_id:
+            ticket += 1
+            recs.append(delete_line(typ, ticket, ident))
+    return recs, target.primitive_id, None
+
+
+def _local_xy(part, x: float, y: float) -> tuple[float, float]:
+    dx, dy = x - part.x, y - part.y
+    rad = math.radians(-(part.rotation or 0))
+    cos_r, sin_r = math.cos(rad), math.sin(rad)
+    lx = dx * cos_r - dy * sin_r
+    ly = dx * sin_r + dy * cos_r
+    if part.mirror:
+        lx = -lx
+    return lx, ly
+
+
+def _local_offset(part, pin) -> tuple[float, float]:
+    """引脚在符号局部坐标里的偏移（未旋转、未镜像）。
+
+    **优先用符号定义的原始坐标**（`Pin.local_x/local_y`）。从绝对坐标反推会带上
+    页面坐标 `_round` 归格的 0.3 误差，足以让移动后的引脚落在导线中段、
+    触发 `L0.PIN_ON_SEGMENT` 整页回滚。
+    """
+    lx0 = getattr(pin, "local_x", None)
+    ly0 = getattr(pin, "local_y", None)
+    if lx0 is not None and ly0 is not None:
+        return lx0, ly0
+    return _local_xy(part, pin.x, pin.y)
+
+
+def _component_doc_uuids(ctx: PageContext, template) -> list[str]:
+    """找出元件引用的 SYMBOL / DEVICE / FOOTPRINT 子文档。"""
+    comp = ctx.state.get(("COMPONENT", template.primitive_id))
+    if not isinstance(comp, dict):
+        return []
+    children = [
+        payload for (typ, _ident), payload in ctx.state.items()
+        if typ == "ATTR" and isinstance(payload, dict)
+        and payload.get("parentId") == template.primitive_id
+    ]
+    by_key = {str(p.get("key") or ""): p.get("value") for p in children}
+    symbol = str(by_key.get("Symbol") or "")
+    device = str(by_key.get("Device") or "")
+    footprint = str(by_key.get("Footprint") or "")
+    if not device:
+        raw = (comp.get("attrs") or {}).get("DeviceName")
+        if isinstance(raw, str):
+            try:
+                device = str((json.loads(raw) or {}).get("uuid") or "")
+            except json.JSONDecodeError:
+                device = ""
+    if device and not footprint:
+        dev_block = next((b for b in ctx.blocks if b.uuid == device), None)
+        if dev_block is not None:
+            meta = dev_block.state().get(("META", "META"))
+            if isinstance(meta, dict):
+                footprint = str((meta.get("attributes") or {}).get("Footprint") or "")
+    return [x for x in (symbol, device, footprint) if x]
+
+
+def _next_ref(ir: SchematicIR, template_ref: str) -> str:
+    prefix = "".join(ch for ch in template_ref if ch.isalpha()) or "U"
+    nums = []
+    for p in ir.real_parts:
+        if p.ref.startswith(prefix):
+            tail = p.ref[len(prefix):]
+            if tail.isdigit():
+                nums.append(int(tail))
+    return f"{prefix}{max(nums, default=0) + 1}"
+
+
+def _plan_add_flag(
+    project: Project,
+    ctx: PageContext,
+    ir: SchematicIR,
+    raw: dict[str, Any],
+    region: Region,
+    zbase: int,
+    ticket: int,
+    idx: int,
+    plan: EditPlan,
+) -> tuple[list[str], str, float, float, str | None]:
+    """克隆一个电源旗标（3V3 / GND 等），放到目标分区。"""
+    template_name = str(raw.get("template") or raw.get("net") or "").strip()
+    if not template_name:
+        return [], "", 0.0, 0.0, f"operations[{idx}] add_flag 需要 template 或 net"
+    flags = [f for f in ir.flags if f.value == template_name]
+    if not flags:
+        return [], "", 0.0, 0.0, f"operations[{idx}] 找不到电源旗标模板：{template_name!r}"
+    template = next((f for f in flags if f.page == region.page), flags[0])
+    try:
+        x = float(raw.get("x"))
+        y = float(raw.get("y"))
+    except (TypeError, ValueError):
+        return [], "", 0.0, 0.0, f"operations[{idx}] add_flag 需要数值 x/y"
+    if not region.contains(x, y):
+        return [], "", 0.0, 0.0, (
+            f"operations[{idx}] 旗标位置 ({x:g},{y:g}) 在分区外"
+        )
+    net = str(raw.get("net") or template.value).strip()
+    src_ctx = ctx
+    if template.page != region.page:
+        src_ctx = load_page_context(project, template.page)
+        if src_ctx is None:
+            return [], "", 0.0, 0.0, f"operations[{idx}] 找不到旗标所在图页：{template.page}"
+        uuids = _component_doc_uuids(src_ctx, template)
+        if uuids:
+            plan.doc_imports.append(DocImport(source_page=template.page, uuids=uuids))
+    component = src_ctx.state.get(("COMPONENT", template.primitive_id))
+    if not isinstance(component, dict):
+        return [], "", 0.0, 0.0, f"operations[{idx}] 找不到旗标 COMPONENT 记录"
+
+    new_comp_id = new_id(f"{region.page}:flag:{net}:{x}:{y}:{idx}")
+    comp_payload = dict(component)
+    comp_payload["x"] = x
+    comp_payload["y"] = y
+    comp_payload["rotation"] = float(raw.get("rotation", template.rotation) or 0)
+    comp_payload["isMirror"] = bool(raw.get("mirror", template.mirror))
+    comp_payload["zIndex"] = zbase
+    recs = [record_line("COMPONENT", ticket, new_comp_id, comp_payload)]
+
+    for (typ, ident), payload in src_ctx.state.items():
+        if not isinstance(payload, dict) or payload.get("parentId") != template.primitive_id:
+            continue
+        child = dict(payload)
+        child["parentId"] = new_comp_id
+        if child.get("x") is not None and child.get("y") is not None:
+            dx, dy = _local_xy(template, float(child["x"]), float(child["y"]))
+            rx, ry = transform_point(dx, dy, 0, 0, comp_payload["rotation"], comp_payload["isMirror"])
+            child["x"] = x + rx
+            child["y"] = y + ry
+        key = str(child.get("key") or "")
+        if key in ("Name", "Global Net Name"):
+            child["value"] = net
+        elif key == "Unique ID":
+            child["value"] = new_comp_id[:8]
+        recs.append(record_line(typ, ticket, new_id(f"{new_comp_id}:{typ}:{ident}"), child))
+    return recs, net, x, y, None
+
+
+def _plan_add_wire(
+    raw: dict[str, Any],
+    region: Region,
+    zbase: int,
+    ticket: int,
+    idx: int,
+) -> tuple[list[str], str, str | None]:
+    points_raw = raw.get("points")
+    if not isinstance(points_raw, list) or len(points_raw) < 2:
+        return [], "", f"operations[{idx}] add_wire 需要至少两个点"
+    points: list[tuple[float, float]] = []
+    for p in points_raw:
+        if not isinstance(p, (list, tuple)) or len(p) != 2:
+            return [], "", f"operations[{idx}] 导线点必须是 [x,y]"
+        try:
+            x, y = float(p[0]), float(p[1])
+        except (TypeError, ValueError):
+            return [], "", f"operations[{idx}] 导线点必须是数值"
+        if not region.contains(x, y):
+            return [], "", f"operations[{idx}] 导线点 ({x:g},{y:g}) 在分区外"
+        points.append((x, y))
+    for a, b in zip(points, points[1:]):
+        if a[0] != b[0] and a[1] != b[1]:
+            return [], "", f"operations[{idx}] 导线线段必须水平或垂直：{a} -> {b}"
+
+    net = str(raw.get("net") or "").strip()
+    wire_id = new_id(f"{region.page}:wire:{idx}:{points}")
+    recs = [
+        record_line("WIRE", ticket, wire_id, {"zIndex": zbase}),
+    ]
+    for a, b in zip(points, points[1:]):
+        line_id = new_id(f"{wire_id}:line:{a}:{b}")
+        recs.append(
+            record_line(
+                "LINE", ticket, line_id,
+                {
+                    "fillColor": None, "fillStyle": None,
+                    "strokeColor": None, "strokeStyle": None, "strokeWidth": None,
+                    "startX": a[0], "startY": a[1], "endX": b[0], "endY": b[1],
+                    "lineGroup": wire_id, "yAxisDirection": "up",
+                },
+            )
+        )
+    if net:
+        mid = ((points[0][0] + points[1][0]) / 2, (points[0][1] + points[1][1]) / 2)
+        recs.append(
+            record_line(
+                "ATTR", ticket, new_id(f"{wire_id}:net"),
+                {
+                    "x": mid[0], "y": mid[1], "rotation": 0,
+                    "color": None, "fontFamily": None, "fontSize": None,
+                    "fontWeight": None, "italic": None, "underline": None, "align": None,
+                    "value": net, "keyVisible": False, "valueVisible": True,
+                    "key": "NET", "fillColor": None, "parentId": wire_id,
+                    "zIndex": 3, "yAxisDirection": "up",
+                },
+            )
+        )
+    recs.append(
+        record_line(
+            "ATTR", ticket, new_id(f"{wire_id}:relevance"),
+            {
+                "x": None, "y": None, "rotation": None,
+                "color": None, "fontFamily": None, "fontSize": None,
+                "fontWeight": None, "italic": None, "underline": None, "align": None,
+                "value": "[]", "keyVisible": None, "valueVisible": None,
+                "key": "Relevance", "fillColor": None, "parentId": wire_id,
+                "zIndex": 2, "yAxisDirection": "up",
+            },
+        )
+    )
+    return recs, net, None
+
+
+def _plan_add_text(
+    raw: dict[str, Any],
+    region: Region,
+    zbase: int,
+    ticket: int,
+    idx: int,
+) -> tuple[str, str | None]:
+    text = str(raw.get("text") or "").strip()
+    if not text:
+        return "", f"operations[{idx}] add_text 需要 text"
+    try:
+        x = float(raw.get("x"))
+        y = float(raw.get("y"))
+    except (TypeError, ValueError):
+        return "", f"operations[{idx}] add_text 需要数值 x/y"
+    if not region.contains(x, y):
+        return "", f"operations[{idx}] 文字位置 ({x:g},{y:g}) 在分区外"
+    return _text_record(region.page, ticket, text, x, y, zbase, idx), None
+
+
+def _text_record(
+    page: str, ticket: int, text: str, x: float, y: float, zbase: int, idx: int
+) -> str:
+    tid = new_id(f"{page}:text:{idx}:{text}:{x}:{y}")
+    return record_line(
+        "TEXT", ticket, tid,
+        {
+            "x": x, "y": y, "rotation": 0, "color": None,
+            "fontFamily": None, "fontSize": 14, "fontWeight": False,
+            "italic": False, "underline": False, "strikeout": None,
+            "align": "LEFT_BOTTOM", "value": text, "fillColor": None,
+            "zIndex": zbase, "locked": False, "yAxisDirection": "up",
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# 应用与验证
+# ---------------------------------------------------------------------------
+
+
+def _rebuilt_ids(plan: EditPlan, after_ir, rebuilt_refs: set[str]) -> set[str]:
+    """本批里被删掉、又用同一位号重建的器件 id。
+
+    `rebuild` 模式先 `clear_region` 删掉分区内全部器件，再按新布局 add 回来。
+    器件的 id 由 `page:ref` 推导，所以重建出来的 id 和删掉的完全一样 ——
+    写后校验里"必须消失"的断言会误判。这里把这部分 id 摘出来放行。
+    """
+    return {p.primitive_id for p in after_ir.parts if p.ref in rebuilt_refs}
+
+
+def apply_edits(project: Project, plan: EditPlan, cards_dir: str, bom_mode: str = "hand",
+                keep_on_error: bool = False) -> EditResult:
+    result = EditResult(ok=False)
+    if not plan.ok:
+        result.error = "计划存在错误，拒绝写入"
+        return result
+    if not plan.records:
+        result.error = "没有可写入的记录"
+        return result
+
+    page = next((p for p in project.pages if p.key == plan.page), None)
+    if page is None:
+        result.error = f"找不到图页：{plan.page}"
+        return result
+    page_path = page.path
+
+    before_issues, _ir, _nl = check_project(project, cards_dir, bom_mode)
+    before_sigs = {_issue_sig(i) for i in before_issues}
+
+    backup = ""
+    try:
+        for imp in plan.doc_imports:
+            doc_backup = import_document_blocks(
+                project, plan.page, imp.source_page, imp.uuids
+            )
+            if doc_backup and not backup:
+                backup = doc_backup
+        page_backup = append_page_lines(
+            project, plan.page, plan.records, make_backup=not bool(backup)
+        )
+        if page_backup and not backup:
+            backup = page_backup
+        result.backup = backup
+        after_project = Project.open(project.path)
+        after_ir = build_ir(after_project)
+        after_nl = solve(after_ir)
+        after_issues, _ir2, _nl2 = check_project(after_project, cards_dir, bom_mode)
+
+        # 1) 新增器件必须存在
+        for ref in plan.expected_refs:
+            if after_ir.part_by_ref(ref) is None:
+                raise RuntimeError(f"新增器件未出现：{ref}")
+        # 2) 新增分区必须存在
+        for rid in plan.expected_region_ids:
+            if not any(r.id == rid for r in after_ir.regions):
+                raise RuntimeError(f"新增分区未出现：{rid}")
+        # 3) 新增器件必须落在指定分区
+        for ref, rid in plan.expected_ref_regions.items():
+            part = after_ir.part_by_ref(ref)
+            if part is None:
+                raise RuntimeError(f"新增器件未出现：{ref}")
+            if part.region_id == rid:
+                continue
+            target = next((r for r in after_ir.regions if r.id == rid), None)
+            # 允许器件落在目标分区内部的子功能分区里
+            if target is not None and target.contains(part.x, part.y):
+                continue
+            raise RuntimeError(f"{ref} 未归入目标分区 {rid}")
+        # 4) 新增电源旗标必须存在
+        for flag in plan.expected_flags:
+            if not any(
+                f.is_flag and f.value == flag["net"]
+                and f.x == flag["x"] and f.y == flag["y"]
+                for f in after_ir.flags
+            ):
+                raise RuntimeError(f"新增电源旗标未出现：{flag['net']} @ ({flag['x']},{flag['y']})")
+        # 5) 被移动器件必须真的到了新位姿
+        for ref, want in plan.expected_moves.items():
+            part = after_ir.part_by_ref(ref)
+            if part is None:
+                raise RuntimeError(f"移动后器件消失：{ref}")
+            if (abs(part.x - want["x"]) > 0.01 or abs(part.y - want["y"]) > 0.01
+                    or abs((part.rotation or 0) - want["rotation"]) > 0.01
+                    or bool(part.mirror) != bool(want["mirror"])):
+                raise RuntimeError(
+                    f"{ref} 未移动到目标位姿：实际 ({part.x:g},{part.y:g}) "
+                    f"rot={part.rotation:g}，期望 ({want['x']:g},{want['y']:g}) "
+                    f"rot={want['rotation']:g}"
+                )
+        # 6) 被删除导线必须从 IR 里消失
+        surviving = {w.id for w in after_ir.wires}
+        for wire_id in plan.expected_wire_deletes:
+            if wire_id in surviving:
+                raise RuntimeError(f"导线未删除：{wire_id}")
+        # 7) 被删除器件/旗标必须从 IR 里消失
+        #
+        # 例外：本批里**重建**的位号会以同一个 id 重新出现（id 由 page:ref 推导）。
+        # 那不算"没删掉"，而是"删了又建"。用 expected_refs 区分这两者。
+        rebuilt = set(plan.expected_refs)
+        surviving_parts = {p.primitive_id for p in after_ir.parts}
+        surviving_refs = {p.ref for p in after_ir.parts}
+        for cid in plan.expected_component_deletes:
+            if cid in surviving_parts and cid not in _rebuilt_ids(
+                    plan, after_ir, rebuilt):
+                raise RuntimeError(f"器件未删除：{cid}")
+        # 指定网络不强制存在：设计过程中可以先放一段带网名的导线，稍后再接引脚。
+        # 如果网名真的没生效，报告里的 UNNAMED_NET / SINGLE_PIN_NET 会提示。
+
+        new_issues = [
+            i for i in after_issues if _issue_sig(i) not in before_sigs
+        ]
+        result.new_issues = [f"{i.severity.upper()} {i.rule}: {i.message}" for i in new_issues]
+        fatal = [i for i in new_issues if i.rule in FATAL_NEW_RULES]
+        result.fatal = [f"{i.rule}: {i.message}" for i in fatal]
+        if fatal:
+            raise RuntimeError("编辑后出现结构性错误")
+        result.ok = True
+        return result
+    except Exception as exc:
+        result.error = str(exc)
+        if backup and os.path.exists(backup) and not keep_on_error:
+            shutil.copy2(backup, page_path)
+        return result
+
+
+def _issue_sig(issue: Issue) -> tuple[str, str, str, str]:
+    subject = issue.subject or {}
+    return (
+        issue.rule,
+        str(subject.get("ref") or ""),
+        str(subject.get("pin") or ""),
+        str((issue.evidence or {}).get("net") or ""),
+    )

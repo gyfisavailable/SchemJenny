@@ -17,7 +17,7 @@ from __future__ import annotations
 from typing import Any
 
 from .conn import Netlist
-from .ir import SchematicIR
+from .ir import SchematicIR, region_size_for_pins
 from .semantics import PartSemantics, analyze
 
 SCHEMA = "schemjenny.review_packet/1"
@@ -88,11 +88,19 @@ def build_packet(
 
     regions_out: list[dict[str, Any]] = []
     for region in ir.regions:
-        refs = [p.ref for p in ir.parts if p.is_real and p.region_id == region.id]
+        parts = [p for p in ir.parts if p.is_real and p.region_id == region.id]
+        pins = sum(len(p.pins) for p in parts)
+        if pins:
+            tier, width, height = region_size_for_pins(pins)
+            suggested = {"suggestedTier": tier, "suggestedSize": [width, height]}
+        else:
+            suggested = {"suggestedTier": "", "suggestedSize": []}
         regions_out.append({
             **region.to_dict(),
-            "partCount": len(refs),
-            "parts": refs,
+            "partCount": len(parts),
+            "parts": [p.ref for p in parts],
+            "pinCount": pins,
+            **suggested,
         })
 
     nets_out: list[dict[str, Any]] = [

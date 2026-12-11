@@ -1,0 +1,41 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "ADA4937-1",
+  "aliases": ["ADA4937-1YCPZ-RL", "ADA4937-2", "ADA4937-2YCPZ-R7"],
+  "manufacturer": "Analog Devices",
+  "category": "diff_amp",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": [
+    "ADA4937-1/ADA4937-2 Datasheet, Rev. F",
+    "Table 7 Pin Function Descriptions（第 9 页）",
+    "SETTING THE OUTPUT COMMON-MODE VOLTAGE（第 22 页）",
+    "POWER-DOWN OPERATION（第 22 页）",
+    "LAYOUT, GROUNDING, AND BYPASSING（第 22 页）"
+  ],
+  "pins": {
+    "-FB":  {"function": "feedback_neg", "note": "负输出，接反馈元件"},
+    "+IN":  {"function": "input_summing", "note": "正输入求和节点"},
+    "-IN":  {"function": "input_summing", "note": "负输入求和节点"},
+    "+FB":  {"function": "feedback_pos", "note": "正输出，接反馈元件"},
+    "+VS":  {"function": "power", "note": "5-8 脚；工作范围 3.0~5.25V"},
+    "VOCM": {"function": "output_cm_set",
+             "note": "输出共模设定端。内部偏置到 [(+VS)+(-VS)]/2，可悬空（误差约 100mV）；需精确控制时外部驱动，输入阻抗约 10kΩ"},
+    "+OUT": {"function": "output"},
+    "-OUT": {"function": "output"},
+    "PD":   {"function": "power_down", "active": "low",
+             "note": "≤1V 关断，≥2V 使能；内部 25kΩ 上拉到 +VS，悬空即使能"},
+    "-VS":  {"function": "ground", "note": "13-16 脚"},
+    "EP":   {"function": "thermal_pad", "note": "不与芯片电气相连，焊到地或散热铜箔"}
+  },
+  "requirements": [
+    {
+      "kind": "control_level", "pin": "PD", "expect": "high", "confidence": "high",
+      "why": "PD 为低有效关断（≤1V 关断、≥2V 使能）；被固定在低电平会让放大器一直关断"
+    },
+    {
+      "kind": "decoupling", "pin": "+VS", "min": "100nF", "to": "GND", "confidence": "high",
+      "why": "手册建议每个电源脚用 1000pF 与 0.1uF 并联旁路（1000pF 更靠近器件），稍远处再加 10uF"
+    }
+  ]
+}
