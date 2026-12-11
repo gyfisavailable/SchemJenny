@@ -124,11 +124,16 @@ python "<skill-dir>/scripts/schdesign.py" "<工程.eprj3>" --templates
 > 引脚包围盒带 PAD（外扩 10），"占位相贴"不等于"画在一起"。
 > 有测试锁住这一点，防止将来调成负值把电容压进晶振。
 
-调参时用 `probe/tune_gaps.py` 扫描，它会报每档的净间隙与是否重叠：
+调参时可以写一个和 `probe/tune_gaps.py` 类似的扫描脚本（本地开发脚本，**不随 Skill 分发**），
+它会报每档的净间隙与是否重叠：
 
 ```bash
+# 需要本地开发树（含 probe/），装包用户没有这个目录
 python probe/tune_gaps.py "<工程.eprj3>"
 ```
+
+自己扫的话，只要对模板的 `branch_gap` 逐档改值、跑一次
+`schdesign.py --layout-only`，再用 `--json` 导出的计划比对坐标即可。
 
 ## 两种组内布局方式
 
@@ -452,7 +457,7 @@ EN   pin1  ← 完全悬空（用户当时的意图就是悬空）
 两个偏移函数都优先读它，缺失时才退回反推（兼容老工程与手工构造的 Part）。
 
 修完后 `existing` 模式在已布线页面上一次通过——同一操作修复前连续失败 3 次。
-测试 `tests/test_pin_grid.py` 专门锁这条：含「反推会漂」和
+本地测试（`tests/` 不随 Skill 分发）专门锁这条：含「反推会漂」和
 「`geom` 与 `design` 两套实现必须一致」两组断言。
 
 ### 串联顺序不能信 children 的排列
@@ -813,9 +818,16 @@ Slot("cap", x=-70, y=40, rot=(90, 270), aim=(("gnd", "down"),), repeat=True)
 「电源脚朝上、GND 脚朝下」整排失效——同排四颗去耦电容朝向随机，旗标上下乱飞。
 两脚件现在直接按「另一脚指向本脚」定轴。
 
-## 复现实验
+## 复现实验（开发者本地）
+
+> 本节的 `probe/` 目录**不随 Skill 分发**，只在本地开发树里存在。
+> 装包用户能用的只有最后一行的 `schdesign.py`。
+> 想自己做 A/B 对照，用 `schdesign.py --layout-only --json <文件>` 导出计划，
+> 再比对两次的坐标即可，不必依赖这些脚本。
 
 ```bash
+# ---- 以下需要本地开发树（含 probe/）----
+
 # A/B 对照（只读，不写工程）
 python probe/layout_ab.py "<工程.eprj3>" --spec probe/stm32_template_design.json \
     --outdir probe/ab
@@ -825,9 +837,11 @@ python probe/layout_ab.py "<工程.eprj3>" --spec probe/stm32_template_design.js
 python probe/reset_page.py "<工程.eprj3>" --title P5 --region "MCU Test" \
     --bbox 10 150 1120 830
 
-# 正式写入
+# ---- 装包用户可用 ----
+
+# 正式写入（先看 dry-run 计划，确认后加 --apply --yes）
 python "<skill-dir>/scripts/schdesign.py" "<工程.eprj3>" \
-    --spec probe/stm32_template_design.json --apply --yes
+    --spec design.json --apply --yes
 ```
 
 ## 边界

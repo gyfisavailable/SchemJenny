@@ -43,7 +43,7 @@ python "<skill-dir>/scripts/schpage.py" "<工程.eprj3>" --prune --apply
 | 索引标题与文件 `META.title` 不符 | 以文件为准修正 |
 | 文件存在但索引没有 | 补登记（否则 EDA 里看不到这张页） |
 
-建页（`create_page`）与重置页（`probe/reset_page.py`）都会在写索引前自动跑一次，
+建页（`create_page`）与重置页（本地开发脚本，不随 Skill 分发）都会在写索引前自动跑一次，
 所以正常流程不会积累孤儿。`--prune` 是历史遗留工程的修复入口。
 
 ## 命令

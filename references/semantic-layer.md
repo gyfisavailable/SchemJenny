@@ -17,8 +17,8 @@
 新增原型：
 
 - `scripts/schir/semantic.py`：Semantic IR + Layout Intent 生成；
-- `scripts/schsemantic.py`：只读 CLI；
-- `tests/test_semantic.py`：MCU 分区模块/角色/意图测试。
+- `scripts/schsemantic.py`：只读 CLI。
+  （本地测试覆盖在 `tests/`，不随 Skill 分发。）
 
 它**不**写 EDA 文件，适合先验证“AI 是否理解电路”。
 
@@ -160,17 +160,17 @@ AI/程序只输出相对关系，不输出绝对坐标：
 ## 5. CLI
 
 ```bash
-python scripts/schsemantic.py <工程.eprj3> \
+python "<skill-dir>/scripts/schsemantic.py" <工程.eprj3> \
   --page Schematic1/P5 \
   --partition "MCU Test" \
-  --outdir probe/semantic
+  --outdir <输出目录>
 ```
 
-输出：
+输出（`--outdir` 由调用者指定，下面是示意）：
 
 ```text
-probe/semantic/semantic.json
-probe/semantic/layout_intent.json
+<输出目录>/semantic.json
+<输出目录>/layout_intent.json
 ```
 
 P5 结果：
