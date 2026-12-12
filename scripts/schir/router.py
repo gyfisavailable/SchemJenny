@@ -16,7 +16,7 @@ from typing import Any
 from .design import DesignComponent, _pin_abs, _pin_dir, _stub_end
 from .geom import body_bbox
 from .ir import Region
-from .patterns import is_power
+from .patterns import is_power, is_gnd, flag_rotation
 
 #: 线段落在**端点器件**本体内的长度上限。超过就当作横穿符号，不算正常出线。
 #: 引脚在本体边缘、外扩 10 的引脚框内缩 8 得本体，正常出线段落在体内约 8 个单位。
@@ -31,6 +31,8 @@ class RouteResult:
     label_nets: set[str] = field(default_factory=set)
     #: 四周都被占用、最终没连上的引脚。这类候选必须重罚，否则评分会选出「网名更少但网络断了」的方案。
     unconnected: set[tuple[str, str]] = field(default_factory=set)
+    #: 网名 -> 该网第一根 add_wire 在 operations 里的下标。用于事后补网名。
+    first_wire_of: dict[str, int] = field(default_factory=dict)
 
 
 def _seg_pt_dist(a, b, p) -> float:
@@ -270,6 +272,21 @@ class Router:
                         if best is None or d < best[0]:
                             best = (d, (wx, wy))
         return best[1] if best else p
+
+    def _foreign_pin_at(self, pt: tuple[float, float],
+                        net: str) -> tuple[str, str] | None:
+        """该坐标上是否有**其它网**的引脚。
+
+        `_clean` 拦不住这种情况：它计算 `skip_pins` 时把"线段端点上的引脚"
+        排除掉了（正常布线里端点就是目标引脚，不排除的话每条线都算压脚）。
+        于是标签 stub 的落点若正好是邻脚，检查会放行——
+        实测 U4.13 的标签短线直接落到 U4.14 上，把 __anon_11/__anon_12 短接。
+        """
+        for key, xy in self.pin_xy.items():
+            if abs(xy[0] - pt[0]) <= 0.6 and abs(xy[1] - pt[1]) <= 0.6:
+                if self.pin_net.get(key, net) != net:
+                    return key
+        return None
 
     def _clean(self, points: list[tuple[float, float]], net: str,
                endpoint_refs: set[str],
@@ -512,9 +529,16 @@ class Router:
         self.result.operations.append({
             "op": "add_wire", "points": [list(p) for p in pts], "net": op_net,
         })
+        # 记下每个网的第一根导线：`run()` 末尾用它给"全靠直连、没写网名"的网补名字。
+        # 不补的话，原本 `wire.net` 携带的网名会随着旧线一起被删掉——
+        # 网表里 D4- 这类名字就凭空消失（实测 USB HUB 页丢了 11 个网名）。
+        self.result.first_wire_of.setdefault(net, len(self.result.operations) - 1)
+        # ``wire_nets`` 的语义是「网名已经落在图上的网」，只有真写了名字才算。
+        # 原来这里无条件 add，导致补名逻辑以为该网已有名字而跳过（实测踩过）。
+        if op_net:
+            self.result.wire_nets.add(net)
         for a, b in zip(pts, pts[1:]):
             self.wires.append((net, a, b))
-        self.result.wire_nets.add(net)
 
     def _route_two(self, a, b, net: str, refs: set[str],
                    skip_pins: set[tuple[str, str]] | None = None) -> bool:
@@ -617,9 +641,23 @@ class Router:
                 n += 1
         return n
 
+    def _can_flag(self, net: str) -> bool:
+        """这条网能不能用**电源旗标符号**表示。
+
+        判据不能只看名字像不像电源：EDA 里电源旗标是**具体符号**
+        （Ground-GND / Power-5V / Power-AGND），网名固定在符号文档里。
+        页上没有 `VREF` 这个符号时，就算 `is_power("VREF")` 为真也放不出旗标 ——
+        原图里 VREF 本来就是**网名标签**，不是电源符号。
+
+        模拟电路尤其容易踩：VREF / VBIAS / AIN+ / VCM 之类都被关键字表判成电源，
+        但页上只有 GND/+5V/AGND 三种符号，于是整页写入失败。
+        所以只有"名字像电源 **且** 有对应符号"才走旗标路径，其余走网名标签。
+        """
+        return is_power(net) and net in self.flag_templates
+
     def _label_pin(self, key: tuple[str, str], net: str, flag: bool = False) -> None:
-        # 电源只允许旗标；单脚网络没有其他连接对象，不需要网名
-        if is_power(net) or len(self.nets.get(net, [])) < 2:
+        # 能放旗标的电源网只允许旗标；单脚网络没有其他连接对象，不需要网名
+        if self._can_flag(net) or len(self.nets.get(net, [])) < 2:
             return
         comp = self.components[key[0]]
         x, y = self.pin_xy[key]
@@ -655,6 +693,8 @@ class Router:
                         continue
                     if not self._label_space(ex, ey, key[0], strict=strict):
                         continue
+                    if self._foreign_pin_at((ex, ey), net) is not None:
+                        continue
                     if not self._clean([(x, y), (ex, ey)], net, {key[0]}):
                         continue
                     key_rank = (self._cross_count((x, y), (ex, ey), net), rank, length)
@@ -665,13 +705,27 @@ class Router:
                 chosen = best[1]
                 break
         if chosen is None:
-            # 最后兜底：标签再挤也要保证网络连通，沿最短法向放一个贴脚标签
-            for length in (12, 10, 8, 6):
-                ex, ey = x + dx * length, y + dy * length
-                if self.region.contains(ex, ey):
+            # 最后兜底：不再要求「标签文字不压导线」，但**必须**不和其他网相碰。
+            #
+            # 原来这里只判 `region.contains`，于是两个网可以从不同引脚外推到
+            # **同一个点**，两条 stub 共端点 = 直接短接。实测 RF 检波器页的
+            # __anon_11 与 __anon_12 就在 (249.5,724.5) 撞上，整页被
+            # L0.NET_CONFLICT 回滚。宁可留一个未连引脚（会进 unconnected 报警），
+            # 也绝不能写出短接。
+            for ndx, ndy in dirs:
+                for length in (12, 10, 8, 6, 14, 16, 18, 20):
+                    ex, ey = x + ndx * length, y + ndy * length
+                    if ex == x and ey == y:
+                        continue
+                    if self._foreign_pin_at((ex, ey), net) is not None:
+                        continue
+                    if not self._clean([(x, y), (ex, ey)], net, {key[0]}):
+                        continue
                     chosen = (ex, ey)
                     self.result.warnings.append(
                         f"{key[0]}.{key[1]}（{net}）标签拥挤，已贴脚放置")
+                    break
+                if chosen is not None:
                     break
         if chosen is None:
             self.result.unconnected.add(key)
@@ -724,18 +778,8 @@ class Router:
         self.result.wire_nets.add(net)
 
     def _flag_rotation(self, net: str, dx: float, dy: float) -> float:
-        """+3V3 默认向上，GND 默认向下；按出线方向旋转。"""
-        if net.upper() == "GND":
-            if dy < 0:
-                return 0.0
-            if dy > 0:
-                return 180.0
-            return 90.0 if dx > 0 else 270.0
-        if dy > 0:
-            return 0.0
-        if dy < 0:
-            return 180.0
-        return 270.0 if dx > 0 else 90.0
+        """电源/接地旗标朝向。实现在 patterns.flag_rotation，这里只做委托。"""
+        return flag_rotation(net, dx, dy)
 
     def _flag_space(self, x: float, y: float, ref: str = "") -> bool:
         rect = (x - 10, y - 10, x + 10, y + 10)
@@ -809,9 +853,65 @@ class Router:
         self.result.wire_nets.add(net)
         return True
 
+    def _bus_power_columns(self, net: str, keys: list[tuple[str, str]],
+                           handled: set[tuple[str, str]]) -> None:
+        """同网引脚在**同一竖列**时，汇成一条竖直总线 + 一个旗标。
+
+        为什么必须有这一步：上面按"同一水平高度"合并只适用于横向排布的引脚，
+        而 IC 的电源/地脚是**沿芯片边竖直排布**、每脚各占一个 Y，
+        行合并永远不触发。实测 ADS1256：U7 有 10 个 AGND 脚，
+        于是整页长出 14 个 AGND 旗标，右侧被一片接地符号淹没。
+
+        写法就是常规原理图做法：每个脚拉一小段水平短线到外侧的总线，
+        总线只在一端挂**一个**旗标。位置从引脚法向外推 12 单位，
+        既避开芯片本体，也不会压到相邻列的引脚。
+        """
+        cols: dict[tuple[int, int], list[tuple[str, str]]] = {}
+        for k in keys:
+            if k in handled or k not in self.pin_xy:
+                continue
+            comp = self.components.get(k[0])
+            if comp is None:
+                continue
+            dx, dy = _pin_dir(comp, k[1])
+            # 只处理水平出线的竖列（上下出线的交给行合并/逐脚放置）
+            if abs(dx) < 0.5 or abs(dy) > 0.5:
+                continue
+            cols.setdefault((round(self.pin_xy[k][0]), 1 if dx > 0 else -1), []).append(k)
+
+        for (x, sign), col in cols.items():
+            if len(col) < 3:
+                continue
+            col.sort(key=lambda k: self.pin_xy[k][1])
+            ys = [self.pin_xy[k][1] for k in col]
+            if ys[-1] - ys[0] > 220:
+                continue
+            bus_x = x + sign * 12.0
+            # 先验证每根短线都不碰其它网，再真画；宁可退回逐脚放置也不造成短接
+            if not all(self._clean([(self.pin_xy[k][0], self.pin_xy[k][1]),
+                                    (bus_x, self.pin_xy[k][1])], net, {k[0]})
+                       for k in col):
+                continue
+            if not self._clean([(bus_x, ys[0]), (bus_x, ys[-1])], net,
+                               {k[0] for k in col}):
+                continue
+            for k in col:
+                px, py = self.pin_xy[k]
+                self._add([(px, py), (bus_x, py)], net)
+            self._add([(bus_x, ys[0]), (bus_x, ys[-1])], net)
+            handled.update(col)
+            # 旗标挂在总线末端（用末端那只脚的外推位置），只挂一个
+            end = col[0] if sign < 0 else col[-1]
+            if not self._place_flag(end, net, sign, 0):
+                self._place_flag(end, net, sign, 1)
+
     def _route_power(self) -> None:
-        """最后放电源：同高度相邻脚合并成小总线，其余就近放旗标。"""
-        power_nets = [n for n in self.nets if is_power(n) and len(self.nets[n]) >= 2]
+        """最后放电源：同高度相邻脚合并成小总线，其余就近放旗标。
+
+        只处理**能放旗标**的电源网（见 `_can_flag`）：页上没有对应符号的
+        VREF/VBIAS 之类留给信号路径走网名标签，否则整页写入失败。
+        """
+        power_nets = [n for n in self.nets if self._can_flag(n) and len(self.nets[n]) >= 2]
         for net in power_nets:
             keys = [(p.split(".", 1)[0], p.split(".", 1)[1]) for p in self.nets[net]]
             keys = [k for k in keys if k in self.pin_xy]
@@ -835,6 +935,8 @@ class Router:
                     for k in row:
                         if self._place_flag(k, net, *_pin_dir(self.components[k[0]], k[1])):
                             pass
+            # 竖排（IC 边缘）的电源/地脚汇成竖直总线，只挂一个旗标
+            self._bus_power_columns(net, keys, handled)
             for k in keys:
                 if k in handled:
                     continue
@@ -964,7 +1066,9 @@ class Router:
             self._label_pin(rep, net, flag=False)
 
     def run(self) -> RouteResult:
-        power_nets = [n for n in self.nets if is_power(n) and len(self.nets[n]) >= 2]
+        # 只有"有旗标符号"的电源网走旗标路径；其余（VREF/VBIAS 这类命名电源）
+        # 当普通信号网处理，用网名标签表达。判据见 `_can_flag`。
+        power_nets = [n for n in self.nets if self._can_flag(n) and len(self.nets[n]) >= 2]
         signal_nets = [n for n in self.nets if n not in power_nets]
 
         # 先布信号，最后放电源；避免电源轨/旗标挡住信号线
@@ -972,7 +1076,31 @@ class Router:
             keys = [(p.split(".", 1)[0], p.split(".", 1)[1]) for p in self.nets[net]]
             self._route_signal_net(net, keys)
         self._route_power()
+        self._stamp_missing_net_names()
         return self.result
+
+    def _stamp_missing_net_names(self) -> None:
+        """给"全靠直连、没写网名"的网补上网名。
+
+        为什么要补：原图里 `D4-` 这类信号网名是挂在**导线自己**的 `net` 属性上的。
+        `existing` 模式会先删掉旧导线，再重新布；新布出来的直连线如果没写网名，
+        那个名字就随着旧线一起消失了——网表从 23 个有名网变 21 个，
+        D4-/D3-/D2-/D1- 全成了 `<unnamed>`。电气上还通，但设计语义丢了。
+
+        补在**第一根导线**上而不是加标签：不改几何、不加视觉噪点，
+        与原图"导线自带网名"的写法一致。能放旗标的电源网已有名字，不重复补；
+        但没有旗标符号的 VREF/VBIAS 仍需要这一笔，否则重排后名字会丢。
+        """
+        for net, idx in self.result.first_wire_of.items():
+            if net in self.result.wire_nets or net in self.result.label_nets:
+                continue
+            if self._can_flag(net):
+                continue
+            op = self.result.operations[idx]
+            if op.get("op") != "add_wire" or op.get("net"):
+                continue
+            op["net"] = net
+            self.result.wire_nets.add(net)
 
 
 def score_route(result: RouteResult) -> tuple[int, int, int, int, float]:

@@ -616,6 +616,9 @@ def apply_plan(
 
     backups: list[str] = []
     backed_up: set[str] = set()
+    # 回滚用**内存快照**，不再依赖磁盘 .bak：
+    # 自动备份默认关闭（见 writer.py），而且失败时把原文写回才是真正的回滚。
+    snapshots: dict[str, str] = {}
     try:
         for op in selected:
             page = next((p for p in project.pages if p.key == op.page), None)
@@ -637,7 +640,10 @@ def apply_plan(
                 new_lines.append(_record_line(ticket, edit.record_id, payload))
             if not new_lines:
                 continue
-            if make_backup and page.path not in backed_up:
+            # 自动备份默认关闭（同 writer.py）：反复迭代会堆出成百上千个 .bak。
+            # 需要时用 SCHIR_KEEP_BACKUP=1 打开。
+            if (make_backup and page.path not in backed_up
+                    and os.environ.get("SCHIR_KEEP_BACKUP") == "1"):
                 backup = page.path + (
                     f".schemjenny-{time.strftime('%Y%m%d-%H%M%S')}"
                     f"-{time.time_ns() % 1_000_000:06d}.bak"
@@ -645,6 +651,9 @@ def apply_plan(
                 shutil.copy2(page.path, backup)
                 backups.append(backup)
                 backed_up.add(page.path)
+            if page.path not in snapshots:
+                with open(page.path, encoding="utf-8") as fh:
+                    snapshots[page.path] = fh.read()
             _append_lines(page.path, block, new_lines)
 
         result.backups = backups
@@ -674,7 +683,13 @@ def apply_plan(
         return result
     except Exception as exc:
         result.error = str(exc)
-        # 回滚所有受影响页面
+        # 回滚所有受影响页面：优先用内存快照（不依赖是否留了 .bak）
+        for path, text in snapshots.items():
+            try:
+                with open(path, "w", encoding="utf-8", newline="") as fh:
+                    fh.write(text)
+            except OSError:
+                pass
         for backup in backups:
             original = backup.rsplit(".schemjenny-", 1)[0]
             if os.path.exists(backup):

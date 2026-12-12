@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+import json
 import re
 from typing import Any, Iterable
 
@@ -397,6 +398,60 @@ def _resolve_value(attrs: dict[str, Any]) -> str:
 # 主构建流程
 # ---------------------------------------------------------------------------
 
+def _build_device_attr_index(blocks: Iterable[logdoc.DocBlock]) -> dict[str, dict[str, Any]]:
+    """从**器件文档**收集默认属性：器件名 -> {属性名: 值}。
+
+    为什么必须有这一层：EDA 自己放的网络标识（接地/电源符号）在**实例**上
+    不写 ``Global Net Name``，只把 ``Name`` 设成字符串 ``"None"``（"未设置"），
+    真值在器件文档的 ``attributes`` 里：
+
+        Ground-GND : {"Name": "GND",  "Global Net Name": "GND"}
+        Power-5V   : {"Name": "+5V",  "Global Net Name": "+5V"}
+
+    只读实例属性时这些符号既没有 ``Global Net Name``、引脚又取不到，
+    于是被判成 `sheet`（图框）——**整页的 GND 符号就被当成图形丢掉了**：
+    重排时既不清理也不重放，它们留在旧坐标上，位置全错。
+
+    索引键同时收 ``title`` 与 ``attributes.Name``，实测两者都可能被当作器件名引用。
+    """
+    index: dict[str, dict[str, Any]] = {}
+    for block in blocks:
+        for (_typ, _ident), val in block.state().items():
+            if _typ != "META" or not isinstance(val, dict):
+                continue
+            attrs = val.get("attributes")
+            if not isinstance(attrs, dict) or not attrs:
+                continue
+            for key in (val.get("title"), attrs.get("Name")):
+                k = str(key or "").strip()
+                if k:
+                    index.setdefault(k, dict(attrs))
+    return index
+
+
+def _is_unset(val: Any) -> bool:
+    """属性是否"未设置"。EDA 把未设置的属性写成字符串 ``"None"``。"""
+    if val is None:
+        return True
+    return str(val).strip() in ("", "None", "null", "NULL")
+
+
+def _device_name_of(attrs: dict[str, Any]) -> str:
+    """从 COMPONENT 的 ``DeviceName`` 里取器件名（JSON 字符串）。"""
+    raw = attrs.get("DeviceName")
+    if not raw:
+        return ""
+    if isinstance(raw, dict):
+        return str(raw.get("name") or "").strip()
+    text = str(raw).strip()
+    if text.startswith("{"):
+        try:
+            return str(json.loads(text).get("name") or "").strip()
+        except (ValueError, TypeError):
+            return ""
+    return text
+
+
 def build_ir(project: Project, pages: Iterable[PageRef] | None = None) -> SchematicIR:
     """构建整工程的 IR（逐页遍历后合并，不假设单页）。"""
     ir = SchematicIR(project=project)
@@ -408,9 +463,10 @@ def build_ir(project: Project, pages: Iterable[PageRef] | None = None) -> Schema
         blocks = logdoc.split_documents(records)
         total_blocks += len(blocks)
         pin_index = _build_part_pin_index(blocks)
+        device_attrs = _build_device_attr_index(blocks)
 
         for block in logdoc.page_blocks(blocks):
-            _consume_page(ir, page, block.state(), pin_index)
+            _consume_page(ir, page, block.state(), pin_index, device_attrs)
 
     ir.stats = {
         "pages": len(targets),
@@ -433,6 +489,7 @@ def _consume_page(
     page: PageRef,
     state: dict[tuple[str | None, str | None], Any],
     pin_index: dict[str, list[_PinDef]],
+    device_attrs: dict[str, dict[str, Any]] | None = None,
 ) -> None:
     # ---- 属性反查表：parentId -> {key: value} -----------------------------
     attrs: dict[str, dict[str, Any]] = {}
@@ -449,7 +506,23 @@ def _consume_page(
         if typ != "COMPONENT" or not isinstance(val, dict):
             continue
         part_id = val.get("partId") or ""
-        own = attrs.get(ident or "", {})
+        # 器件属性有两个来源，必须都收：
+        #   ① COMPONENT 载荷自带的 `attrs`（DeviceName / Footprints / Devices …）
+        #   ② parentId 指向本器件的 ATTR 子记录（Name / Symbol / Designator …）
+        # 早先只收 ②，而 `DeviceName` 只在 ① 里 —— 于是查不到器件文档，
+        # EDA 放的 GND/电源符号拿不到 `Global Net Name`，被判成图框丢掉。
+        own = dict(val.get("attrs") or {})
+        own.update(attrs.get(ident or "", {}))
+
+        # 合并器件文档的默认属性：实例上"未设置"（通常是字符串 "None"）的键
+        # 回落到器件文档。EDA 放的 GND/电源符号靠这一步才能拿到
+        # `Global Net Name`（见 _build_device_attr_index）。
+        dev_name = _device_name_of(own)
+        if device_attrs and dev_name:
+            defaults = device_attrs.get(dev_name)
+            if defaults:
+                own = {**defaults,
+                       **{k: v for k, v in own.items() if not _is_unset(v)}}
 
         # 先按符号 uuid 取引脚定义（缺失时退回 partId），再据此分类
         symbol_key = str(own.get("Symbol") or "")

@@ -35,8 +35,45 @@ class Pattern:
     meta: dict[str, Any] = field(default_factory=dict)
 
 
+#: 接地网络的固定集合。`AGND`/`DGND`/`VSS` 这些都是地，
+#: 但 **不是** 电源——符号朝向要按地处理（横杠朝下），不能当电源翻到上面去。
+GND_NAMES = {"GND", "AGND", "DGND", "VSS", "VEE"}
+
+
 def is_power(net: str) -> bool:
     return str(net or "").strip().upper() in POWER_WORDS
+
+
+def flag_rotation(net: str, dx: float, dy: float) -> float:
+    """电源/接地旗标的旋转角（90° 的整数倍）。
+
+    ``(dx, dy)`` 是**从连线端点到旗标**的方向。
+
+    * 接地网（GND/AGND/DGND/VSS/…）：符号横杠朝下。旗标在端点下方 → ``0``；
+      在端点上方 → ``180``；水平时按左右给 ``90/270``。
+    * 电源网（+3V3/VDD/…）：符号朝上，规则与地**相反**：旗标在端点上方 → ``0``。
+
+    这条「地与电源互为镜像」的约定是三处调用方共用的，写错会让地符号倒画。
+    """
+    if is_gnd(net):
+        if dy < 0:
+            return 0.0
+        if dy > 0:
+            return 180.0
+        return 90.0 if dx > 0 else 270.0
+    if dy > 0:
+        return 0.0
+    if dy < 0:
+        return 180.0
+    return 270.0 if dx > 0 else 90.0
+
+
+def is_gnd(net: str | None) -> bool:
+    """这个网是不是地？名字命中固定集合或以 GND 结尾都算。"""
+    up = str(net or "").strip().upper()
+    if not up:
+        return False
+    return up in GND_NAMES or up.endswith("GND")
 
 
 def _two_pin(part: Part) -> bool:

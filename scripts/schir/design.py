@@ -22,7 +22,7 @@ from typing import Any
 
 from .conn import Netlist, solve
 from .ir import Part, Pin, Region, SchematicIR, build_ir, region_size_for_pins, transform_point
-from .patterns import Pattern, detect_patterns, pattern_map
+from .patterns import Pattern, detect_patterns, pattern_map, is_gnd, flag_rotation
 from .project import Project
 from .twoterm import build_topology, layout_topology
 
@@ -154,6 +154,47 @@ def _bbox(part: Part, rotation: float, mirror: bool) -> tuple[float, float, floa
     return (min(xs) - PAD, min(ys) - PAD, max(xs) + PAD, max(ys) + PAD)
 
 
+def _fit_in_region(comp: "DesignComponent", region: "Region",
+                   pad: float = 2.0) -> bool:
+    """把器件挪进分区：锚点与**全部引脚**都要落在框内。
+
+    为什么必须单独做这一步：`_place` 是按**本体包围盒**排行的，
+    而写入层校验的是**锚点**（`_plan_move_component` 用 `region.contains(x,y)`）。
+    器件的锚点常常不在本体中心——排针的锚点在本体左侧 12.5 单位，
+    本体贴到分区左边界时锚点就已经出界了。实测 RF 检波器页的 U3：
+    分区 x1=208，本体左缘 218，锚点却落在 205.5，写入直接拒绝。
+
+    返回 False 表示这个器件比分区还大，挪不进去。
+    """
+    xs: list[float] = [comp.x]
+    ys: list[float] = [comp.y]
+    for pin in comp.part.pins:
+        dx, dy = _local_offset(comp.part, pin)
+        rx, ry = transform_point(dx, dy, 0, 0, comp.rotation, comp.mirror)
+        xs.append(comp.x + rx)
+        ys.append(comp.y + ry)
+
+    lo_x, hi_x = region.x1 + pad, region.x2 - pad
+    lo_y, hi_y = region.y1 + pad, region.y2 - pad
+    if max(xs) - min(xs) > hi_x - lo_x or max(ys) - min(ys) > hi_y - lo_y:
+        return False
+
+    if min(xs) < lo_x:
+        comp.x += lo_x - min(xs)
+    elif max(xs) > hi_x:
+        comp.x += hi_x - max(xs)
+    if min(ys) < lo_y:
+        comp.y += lo_y - min(ys)
+    elif max(ys) > hi_y:
+        comp.y += hi_y - max(ys)
+
+    return (region.contains(comp.x, comp.y)
+            and all(region.contains(comp.x + rx, comp.y + ry)
+                    for rx, ry in ((transform_point(*_local_offset(comp.part, p),
+                                                    0, 0, comp.rotation, comp.mirror))
+                                   for p in comp.part.pins)))
+
+
 def _place(components: list[DesignComponent], region: Region) -> None:
     """确定性行式布局：大件在前，行内从左到右，行间从上到下。"""
     def rank(c: DesignComponent) -> tuple[int, str]:
@@ -194,6 +235,9 @@ def _place(components: list[DesignComponent], region: Region) -> None:
         last_rank = comp_rank
         comp.x = cursor_x - x0
         comp.y = row_top - y1
+        # 锚点/引脚可能出界（锚点常与本体左缘错开），挪进分区后再记账
+        if not _fit_in_region(comp, region):
+            raise ValueError(f"分区放不下：{comp.ref}")
         for pin in comp.part.pins:
             dx, dy = _local_offset(comp.part, pin)
             rx, ry = transform_point(dx, dy, 0, 0, comp.rotation, comp.mirror)
@@ -837,17 +881,8 @@ def _place_mcu(
         return ""
 
     def flag_rotation(net: str, dx: float, dy: float) -> float:
-        if net.upper() == "GND":
-            if dy < 0:
-                return 0.0
-            if dy > 0:
-                return 180.0
-            return 90.0 if dx > 0 else 270.0
-        if dy > 0:
-            return 0.0
-        if dy < 0:
-            return 180.0
-        return 270.0 if dx > 0 else 90.0
+        # 实现在 patterns.flag_rotation：三处调用方必须给出同一答案
+        return flag_rotation(net, dx, dy)
 
     # 芯片所在二级分区：先给电源旗标占位，再按优先级摆其他器件
     if flag_slots is not None:

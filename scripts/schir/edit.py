@@ -290,6 +290,23 @@ def plan_edits(project: Project, spec: dict[str, Any]) -> EditPlan:
             plan.errors.append(f"operations[{idx}] 找不到分区：{region_ref!r}")
             continue
 
+        if kind == "remove_region":
+            recs, err = _plan_remove_region(ctx, ir, region, raw, ticket, idx)
+            if err:
+                plan.errors.append(err)
+                continue
+            records.extend(recs)
+            plan.operations.append(
+                EditOperation(
+                    kind=kind,
+                    summary=f"删除分区框 {region.label or region.id}",
+                    page=page_key,
+                    region=region.label or region.id,
+                    data={"id": region.primitive_id or region.id},
+                )
+            )
+            continue
+
         if kind == "clear_region":
             recs, parts_gone, ids_gone, wires_gone, skipped, _err = _plan_clear_region(
                 ctx, ir, region, raw, ticket, idx
@@ -505,6 +522,52 @@ def _find_free_position(
     return None
 
 
+def _plan_remove_region(
+    ctx: PageContext,
+    ir: SchematicIR,
+    region: Region,
+    raw: dict[str, Any],
+    ticket: int,
+    idx: int,
+) -> tuple[list[str], str | None]:
+    """删除一个一级分区框：RECT 本体 + 框内的标签 TEXT。
+
+    为什么需要它：`add_region` 能建但删不掉。实际用起来会卡住两件事——
+
+    * 分区放不下外围子块时要换成更大的框，旧框删不掉就只能重开图页；
+    * 反复试布局会在页面上留下一堆空框。
+
+    ``clear_region`` 只清**内容**（器件/导线/旗标）不动框本身，两者互补。
+
+    安全约束：框里还有器件时默认拒绝，要求先 ``clear_region`` 或显式
+    ``force``。否则删掉框会让器件失去归属，后续所有按分区的操作都找不到它们。
+    """
+    pid = region.primitive_id or region.id
+    if not pid:
+        return [], f"operations[{idx}] 该分区没有 primitive_id，无法删除"
+
+    inside = [p for p in ir.parts
+              if p.page == region.page and p.is_real
+              and region.contains(p.x, p.y)]
+    if inside and not raw.get("force"):
+        names = "、".join(sorted(p.ref for p in inside)[:5])
+        return [], (f"operations[{idx}] 分区 {region.label or pid} 内还有 "
+                    f"{len(inside)} 个器件（{names}…）；先 clear_region 或加 force")
+
+    recs = [delete_line("RECT", ticket, pid)]
+    # 标签文字：落在框内、且内容与分区标签一致的 TEXT
+    wanted = {t for t in (region.texts or []) if t}
+    if region.label:
+        wanted.add(region.label)
+    for (typ, ident), payload in ctx.state.items():
+        if typ != "TEXT" or not isinstance(payload, dict) or not ident:
+            continue
+        text = str(payload.get("text") or payload.get("value") or "").strip()
+        if text and text in wanted:
+            recs.append(delete_line("TEXT", ticket, ident))
+    return recs, None
+
+
 def _plan_add_region(
     page: str,
     raw: dict[str, Any],
@@ -640,7 +703,7 @@ def _plan_add_component(
     if not isinstance(component, dict):
         return [], "", f"operations[{idx}] 找不到模板 COMPONENT 记录"
 
-    new_comp_id = new_id(f"{region.page}:{ref}:component")
+    new_comp_id = new_id(f"{region.page}:{ref}:component:{ticket}")
     if any(ident == new_comp_id for _typ, ident in ctx.state) and not cleared_before:
         # id 由 page:ref 推导（刻意的：同 seed 同 id，便于重放）。
         # 但若这批里先 clear_region 删掉了同名器件，那个 id 的文件记录已被
@@ -1022,7 +1085,17 @@ def _plan_add_flag(
         return [], "", 0.0, 0.0, f"operations[{idx}] add_flag 需要 template 或 net"
     flags = [f for f in ir.flags if f.value == template_name]
     if not flags:
-        return [], "", 0.0, 0.0, f"operations[{idx}] 找不到电源旗标模板：{template_name!r}"
+        # ⚠ 不要"退用任意旗标当符号"。电源符号（Ground-GND / Power-5V）的网名
+        # 固定在**器件文档**的 `Global Net Name` 里，实例改 Name 盖不掉 ——
+        # 实测拿 GND 符号克隆一个 VREF 旗标，写回去仍被读成 GND，
+        # 随后报「新增电源旗标未出现」。
+        # 正确的替代：给这条网换个不像电源的名字，让布线器改用网名标签。
+        return [], "", 0.0, 0.0, (
+            f"operations[{idx}] 工程里没有 {template_name!r} 的电源旗标符号。"
+            "电源符号的网名固定在器件文档里、无法复用；"
+            f"若 {template_name!r} 并非电源网，请改用网名标签"
+            "（避开 VCC/VDD/GND/VREF 等字样）"
+        )
     template = next((f for f in flags if f.page == region.page), flags[0])
     try:
         x = float(raw.get("x"))
@@ -1046,7 +1119,9 @@ def _plan_add_flag(
     if not isinstance(component, dict):
         return [], "", 0.0, 0.0, f"operations[{idx}] 找不到旗标 COMPONENT 记录"
 
-    new_comp_id = new_id(f"{region.page}:flag:{net}:{x}:{y}:{idx}")
+    # 同样带票号：否则重建时同位置的旗标会复用上一版被删旗标的 id，
+    # 写后校验"被删旗标必须消失"就会误报（实测 P1）。
+    new_comp_id = new_id(f"{region.page}:flag:{net}:{x}:{y}:{idx}:{ticket}")
     comp_payload = dict(component)
     comp_payload["x"] = x
     comp_payload["y"] = y
@@ -1100,7 +1175,10 @@ def _plan_add_wire(
             return [], "", f"operations[{idx}] 导线线段必须水平或垂直：{a} -> {b}"
 
     net = str(raw.get("net") or "").strip()
-    wire_id = new_id(f"{region.page}:wire:{idx}:{points}")
+    # 种子带上**票号**：line-log 的 ticket 每写一次就增长，于是同一几何的导线
+    # 在两次写入之间拿到不同 id。否则重建时新导线会复用上一版被删导线的 id，
+    # 写后校验"被删导线必须消失"就会误报（实测 P1：一条 20 单位短线）。
+    wire_id = new_id(f"{region.page}:wire:{ticket}:{idx}:{points}")
     recs = [
         record_line("WIRE", ticket, wire_id, {"zIndex": zbase}),
     ]

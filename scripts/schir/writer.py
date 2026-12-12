@@ -123,7 +123,10 @@ def append_page_lines(
         new_text += "\n"
 
     backup: str | None = None
-    if make_backup:
+    # 自动备份默认**关闭**：每写一次就在工程里落一个 `.schemjenny-*.bak`，
+    # 反复迭代时会堆出几百个文件（实测 test2 单页的备份累计上 GB）。
+    # 需要时用环境变量 SCHIR_KEEP_BACKUP=1 打开。
+    if make_backup and os.environ.get("SCHIR_KEEP_BACKUP") == "1":
         backup = page.path + (
             f".schemjenny-{time.strftime('%Y%m%d-%H%M%S')}"
             f"-{time.time_ns() % 1_000_000:06d}.bak"

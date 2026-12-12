@@ -39,6 +39,9 @@ GAP = 30.0
 #: 组间拼装的扫描步长（10 mil 网格的整数倍，保证坐标可读）。
 GRID = 20.0
 #: 与 design.MARGIN 保持一致的分区边距。
+#: `strict`（贴边）子块与分区边框之间的额外留白。
+#: 只留 MARGIN（8）会让器体贴得像压在框线上，读图和后续走线都别扭。
+BORDER_GAP = 24.0
 
 DIRS: dict[str, tuple[float, float]] = {
     "right": (1.0, 0.0),
@@ -331,8 +334,8 @@ TEMPLATES: tuple[Template, ...] = (
         default_place="center",
         topology="chip_container",
         container=True,
-        side_gap=40.0,
-        ring_gap=40.0,
+        side_gap=50.0,
+        ring_gap=50.0,
         # 只接电源/GND 或悬空的子块**保持原位**，留给人工布局
         power_place="keep",
         slots=_slots(
@@ -345,8 +348,8 @@ TEMPLATES: tuple[Template, ...] = (
         default_place="center",
         topology="chip_container",
         container=True,
-        side_gap=40.0,
-        ring_gap=40.0,
+        side_gap=50.0,
+        ring_gap=50.0,
         power_place="below",
         slots=_slots(
             Slot("chip", "主芯片（容器锚点）", 0.0, 0.0, rot=(0.0, 180.0)),
@@ -354,13 +357,19 @@ TEMPLATES: tuple[Template, ...] = (
     ),
     Template(
         name="led_branch",
-        desc="LED 支路：限流电阻在上、LED 在下，电源朝上、GND 朝下",
+        desc="LED 支路：串联两脚件，接电源的一端在上、接地的一端在下"
+             "（页面 +y 向上，故 resistor 槽 y=+40 在上、led 槽 y=-40 在下；"
+             "实际哪个元件在上由网表决定，见 _fix_series_order）",
         default_place="right",
         slots=_slots(
-            Slot("resistor", "限流电阻（电源朝上）", 0.0, 40.0,
-                 rot=(90.0, 270.0), aim=(("power", "up"),)),
-            Slot("led", "发光二极管（GND 朝下）", 0.0, -40.0,
-                 rot=(90.0, 270.0), aim=(("gnd", "down"),)),
+            # aim 同时写「电源朝上」与「GND 朝下」：串联支路里元件的一端可能是电源、
+            # 也可能是地（取决于接法）。只写 power 时，接地的那个解析不到任何 aim
+            # 约束，朝向会随机——实测 R15 被转成 GND 朝上、与电路相反。
+            Slot("resistor", "限流电阻（竖直，接电源的一端朝上 / 接地的一端朝下）",
+                 0.0, 40.0, rot=(90.0, 270.0),
+                 aim=(("power", "up"), ("gnd", "down"))),
+            Slot("led", "发光二极管（竖直，阳极朝上、阴极朝下）", 0.0, -40.0,
+                 rot=(90.0, 270.0), aim=(("power", "up"), ("gnd", "down"))),
         ),
     ),
     Template(
@@ -411,6 +420,20 @@ TEMPLATES: tuple[Template, ...] = (
             Slot("cell", "两脚器件（竖放，GND 朝下）", 0.0, 0.0,
                  rot=(90.0, 270.0), aim=(("gnd", "down"),),
                  step=(40.0, 0.0), repeat=True),
+        ),
+    ),
+    Template(
+        name="pin_branch",
+        desc="芯片单端元件：只用**一个脚**接芯片（BOOT/模式上下拉电阻、偏置电容等）。"
+             "横向放置，接芯片的那只脚朝向芯片、另一端朝外；"
+             "容器会把它对齐到自己那个芯片脚。配合 children 的 each:true 逐个摆",
+        default_place="right",
+        # 关键：rot 只给 (0,180) → 元件是**横**的，引脚在 ±x 方向。
+        # 不给 aim —— 哪只脚朝芯片由容器的 _best_child_rotation 按网表决定，
+        # 写死 aim（如 gnd-down）会把它转成竖放，"正对芯片"就没了。
+        slots=_slots(
+            Slot("cell", "单端两脚元件（横向，接芯片端朝内）", 0.0, 0.0,
+                 rot=(0.0, 180.0), step=(0.0, -40.0), repeat=True),
         ),
     ),
     Template(
@@ -794,6 +817,51 @@ class Fragment:
             entry["rotation"] = (old - theta if entry.get("mirror") else old + theta) % 360.0
         # 锚点从**引脚偏移**重算，不直接转坐标：符号的 (rot,mirror) 才是权威，
         # 直接转点会在镜像件上与器件几何失配。
+        self.anchors = {}
+        for comp in self.comps:
+            offs = rotated_offsets(comp.part, comp.rotation, comp.mirror)
+            for num, (ox, oy) in offs.items():
+                net = self.pin_net.get((comp.ref, num))
+                if net:
+                    self.anchors.setdefault(net, []).append(
+                        (round(comp.x + ox, 2), round(comp.y + oy, 2))
+                    )
+        self.recompute_bbox()
+
+    def mirror_x(self) -> None:
+        """把整个片段左右镜像（绕自身中心的竖直轴）。
+
+        为什么需要它：晶振这类"中间串联件 + 两端并联件"的子块，
+        单纯**旋转**改不了并联件的朝向。80° 转过去以后，
+        两颗负载电容的 GND 脚会指向芯片一侧（实测 ADS1256 就是），
+        而旋转 180° 虽然能把它们甩到外侧，却会打乱引脚顺序导致走线交叉。
+
+        镜像可以两全：并联件翻到外侧，串联件的引脚上下顺序不变。
+
+        位姿换算：镜像与旋转反交换（``S·R(θ) = R(-θ)·S``），且
+        两次镜像互相抵消，所以
+
+            ``rot' = -rot``，``mirror' = not mirror``
+        """
+        if not self.comps:
+            return
+        cx, _cy = self.center
+
+        def flip_pt(px: float) -> float:
+            return round(2.0 * cx - px, 2)
+
+        for comp in self.comps:
+            comp.x = flip_pt(comp.x)
+            comp.rotation = (360.0 - float(comp.rotation or 0.0)) % 360.0
+            comp.mirror = not comp.mirror
+            comp.bbox = pin_bbox(comp.part, comp.rotation, comp.mirror)
+        for entry in self.entries:
+            if entry.get("x") is None:
+                continue
+            entry["x"] = flip_pt(entry["x"])
+            entry["rotation"] = (360.0 - float(entry.get("rotation") or 0.0)) % 360.0
+            entry["mirror"] = not entry.get("mirror")
+        # 锚点同样从引脚偏移重算（符号的 (rot,mirror) 才是权威）
         self.anchors = {}
         for comp in self.comps:
             offs = rotated_offsets(comp.part, comp.rotation, comp.mirror)
@@ -2072,6 +2140,60 @@ class _ChildSlot:
     ring: int = 1
     target: float | None = None     # 主接口脚对齐的坐标（left/right 用 y，above/below 用 x）
     priority: int = 50              # 抢占顺序：大的先挑位置
+    #: AI 显式锁定这一侧：不允许降级到别的侧。
+    #: 子块对外只靠网名连接时，换侧不影响电气正确性，但会打乱读图顺序
+    #: （例：USB 拓展坞 4 个等价输出口该排成一列，被挤到四侧就难读了）。
+    strict: bool = False
+    #: 芯片单端元件（只有一个脚接芯片）：**直接对齐到它自己那个芯片脚**，
+    #: 不参与侧位竞争。这类元件"贴着自己那只脚"才有意义，
+    #: 按侧位容量去挤会把它们推离对应的引脚。
+    radial: bool = False
+
+
+def _expand_each(children: list[Any]) -> list[Any]:
+    """把带 ``each: true`` 的子块展开成"每个器件一个子块"。
+
+    为什么需要：芯片周围常见**只用一个脚接芯片**的元件（BOOT/模式的上下拉电阻、
+    偏置电容等）。它们各自贴着**自己那个芯片脚**放才对，排成一行反而拉长走线。
+
+    展开后每个元件都是独立子块，于是容器的既有机制自动生效：
+    `_chip_facing_pins` 找到它接的那个芯片脚 → 设成对齐目标；
+    `_best_child_rotation` 把"接芯片的那只脚"转向芯片。
+
+    写法：
+
+    .. code-block:: json
+
+        {"label": "引脚电阻", "template": "pin_branch", "place": "right",
+         "each": true, "members": ["R17", "R18", "R19"]}
+
+    等价于写三个独立子块，但不用重复三遍。
+    """
+    out: list[Any] = []
+    for raw in children:
+        if not isinstance(raw, dict) or not raw.get("each"):
+            out.append(raw)
+            continue
+        raw_slots = raw.get("slots") or {}
+        members = [str(m) for m in (raw.get("members") or [])]
+        if not members:
+            members = [str(k) for k in raw_slots]
+        # 取一个槽位名（展开后每块只放一个器件，槽位名沿用原来的）
+        slot_name = "cell"
+        if raw_slots:
+            first = next(iter(raw_slots.values()))
+            slot_name = str(first[0] if isinstance(first, (list, tuple)) and first
+                            else first or "cell")
+        base_label = str(raw.get("label") or "").strip()
+        for ref in members:
+            item = {k: v for k, v in raw.items() if k not in ("each", "members", "slots")}
+            item["label"] = f"{base_label} {ref}".strip() or ref
+            item["members"] = [ref]
+            item["slots"] = {ref: slot_name}
+            # 标记为"径向单端元件"：容器会把它们直接对齐到各自的芯片脚
+            item["radial"] = True
+            out.append(item)
+    return out
 
 
 def _chip_facing_pins(plan, chip_pin_net: dict[str, str],
@@ -2137,11 +2259,24 @@ def _child_priority(plan, explicit: int | None = None,
 def _classify_child(plan, chip_pin_net: dict[str, str],
                     chip_pins: dict[str, tuple[float, float]],
                     power_place: str,
-                    priority: int | None = None) -> _ChildSlot:
+                    priority: int | None = None,
+                    strict: bool = False,
+                    radial: bool = False) -> _ChildSlot:
     """决定子块放哪一侧、要不要占内圈。"""
     hits = _chip_facing_pins(plan, chip_pin_net, chip_pins)
 
     prio = _child_priority(plan, priority, bool(hits))
+
+    # 径向放置只对**真正的"单端接芯片"元件**生效：恰好一个脚落在芯片信号网上。
+    #
+    # 排除两类：
+    # * 一个芯片脚都没有的（如 LED 限流支路：一端 +5V、一端 GND）——
+    #   它们贴不贴芯片毫无意义，硬按"径向"放反而会被拉离原本的位置；
+    # * 两个以上芯片脚的（晶振、串联匹配件）—— 它们需要的是与多个脚对齐，
+    #   不是贴着某一个脚摆。
+    if radial:
+        chip_nets_hit = {net for net, _cx, _cy in hits}
+        radial = len(chip_nets_hit) == 1
 
     # 1) 用户**显式**写的 side/place 优先。
     #    只看 place_explicit：模板的 default_place（如 bridge_4arm 的 below）
@@ -2149,9 +2284,10 @@ def _classify_child(plan, chip_pin_net: dict[str, str],
     if getattr(plan, "place_explicit", False):
         want = str(plan.place or "").strip()
         if want in ("left", "right", "above", "below"):
-            return _ChildSlot(plan, want, must_close=bool(hits), priority=prio)
+            return _ChildSlot(plan, want, must_close=bool(hits), priority=prio,
+                              strict=strict, radial=radial)
         if want in ("keep", "center"):
-            return _ChildSlot(plan, "keep", priority=prio)
+            return _ChildSlot(plan, "keep", priority=prio, strict=strict, radial=radial)
 
     # 2) 有信号脚接芯片 → 按那些脚所在的侧（芯片左右分列，用 x 判断）
     if hits:
@@ -2159,12 +2295,12 @@ def _classify_child(plan, chip_pin_net: dict[str, str],
         side = "left" if left * 2 >= len(hits) else "right"
         # 排针是接口器件，可以放外圈；晶振/复位这类必须贴芯片
         must = not str(plan.template).startswith("header")
-        return _ChildSlot(plan, side, must_close=must, priority=prio)
+        return _ChildSlot(plan, side, must_close=must, priority=prio, strict=strict, radial=radial)
 
     # 3) 只接电源/GND，或完全悬空
     if power_place in ("left", "right", "above", "below"):
-        return _ChildSlot(plan, power_place, priority=prio)
-    return _ChildSlot(plan, "keep", priority=prio)
+        return _ChildSlot(plan, power_place, priority=prio, strict=strict, radial=radial)
+    return _ChildSlot(plan, "keep", priority=prio, strict=strict, radial=radial)
 
 
 def _is_explicit_place(slot: "_ChildSlot") -> bool:
@@ -2206,8 +2342,54 @@ def _toward_chip(side: str, x: float, y: float) -> float:
     return {"left": x, "right": -x, "below": y, "above": -y}.get(side, 0.0)
 
 
-def _best_child_rotation(plan, side: str, chip_nets: set[str]) -> int:
-    """挑一个让「接芯片的那些脚」最贴近芯片侧的旋转量（k×90°）。
+def _order_score(plan, side: str, chip_nets: set[str],
+                 chip_pin_net: dict[str, str] | None,
+                 chip_pins: dict[str, tuple[float, float]] | None,
+                 k: int, mirrored: bool = False) -> int:
+    """按 k 旋转后，子块引脚与芯片引脚的**排列顺序**是否一致（越大越好 = 越少交叉）。
+
+    为什么需要这一项：`_best_child_rotation` 只看"朝芯片方向的投影"，
+    而晶振这种两脚对称的器件转 0° 和 180° 投影完全相同 —— 打平时它取前者，
+    于是出现「芯片 XOUT 在下、晶振 pin1 在上」这种上下颠倒的接法，
+    两条线必须交叉一次才能连上。实测 SL2.1A 页就是这样。
+
+    判据只看**相对顺序**（不要求绝对对齐）：对每一对"接了芯片的脚"，
+    比较子块侧的坐标差与芯片侧的坐标差符号；符号相反就是一次交叉。
+    """
+    if not chip_pin_net or not chip_pins:
+        return 0
+    cx, cy = plan.center
+    # 沿边排序的轴：左右两侧的引脚是沿 y 排的，上下两侧沿 x 排
+    horizontal = side in ("left", "right")
+    axis = 1 if horizontal else 0
+    rows: list[tuple[float, float]] = []       # (子块引脚坐标, 芯片引脚坐标)
+    for net, pins in (plan.ports or {}).items():
+        if net not in chip_nets or not pins:
+            continue
+        chip_xy = [chip_pins[n] for n, name in chip_pin_net.items()
+                   if name == net and n in chip_pins]
+        if not chip_xy:
+            continue
+        gx, gy = _rot_about(pins[0][0], pins[0][1], cx, cy, k)
+        if mirrored:
+            gx = 2.0 * cx - gx          # 左右镜像后 x 相对中心取反
+        rows.append(((gx, gy)[axis], chip_xy[0][axis]))
+    if len(rows) < 2:
+        return 0
+    cross = 0
+    for i in range(len(rows)):
+        for j in range(i + 1, len(rows)):
+            g = rows[i][0] - rows[j][0]
+            c = rows[i][1] - rows[j][1]
+            if g * c < 0:
+                cross += 1
+    return -cross
+
+
+def _best_child_rotation(plan, side: str, chip_nets: set[str],
+                         chip_pin_net: dict[str, str] | None = None,
+                         chip_pins: dict[str, tuple[float, float]] | None = None) -> int:
+    """挑一个让「接芯片的那些脚」最贴近芯片侧、且**排列顺序一致**的旋转量（k×90°）。
 
     为什么需要它：子块的朝向是模板按**自身结构**定的，容器把它放到哪一侧是
     另一件事。晶振组就是这样——模板让晶振居中、两颗电容分列两侧；整体转 90°
@@ -2215,25 +2397,92 @@ def _best_child_rotation(plan, side: str, chip_nets: set[str]) -> int:
     电容排在它外面。选错了就成了"电容夹在晶振和芯片中间"，走线全被挡住。
 
     判据不写死角度，而是直接量：把接芯片的脚的坐标按每种旋转算一遍，
-    取「在朝向芯片方向上投影之和」最大的那个。坐标用解析旋转，不动真对象。
+    取「在朝向芯片方向上投影之和」最大的那个；投影打平时（对称器件转 180°
+    投影不变）再按 `_order_score` 减少交叉。
     """
     pts: list[tuple[float, float]] = []
     for net, pins in (plan.ports or {}).items():
         if net in chip_nets:
             pts.extend(pins)
     if not pts:
-        return 0
+        return 0, False
     cx, cy = plan.center
-    best_k, best_score = 0, None
-    for k in range(4):
-        score = sum(_toward_chip(side, *_rot_about(px, py, cx, cy, k))
-                    for px, py in pts)
-        if best_score is None or score > best_score + 1e-6:
-            best_score, best_k = score, k
-    return best_k
+
+    # 只允许"引脚排列与所属边平行"的旋转。
+    # 放在芯片左右侧时，接口脚应该竖着排，才能和芯片引脚一一对齐；
+    # 转 90° 会让它们横躺（两脚同高），虽然"离芯片更近"却排不成一列。
+    # 判据：先看 k=0 时这些脚的主轴，再据此只保留同奇的 k。
+    #
+    # **只有一个接口脚时不设限**：芯片单端元件（BOOT/模式电阻之类）只有一只脚
+    # 接芯片，要的正是"横过来、那只脚正对芯片"；限定沿边平行反而会把它转成竖的，
+    # 与"另一端朝外"的意图相反。
+    interface_nets = {n for n in (plan.ports or {}) if n in chip_nets}
+    if len(interface_nets) >= 2:
+        xs = {round(px, 3) for px, _py in pts}
+        ys = {round(py, 3) for _px, py in pts}
+        vertical_pins = len(xs) <= len(ys)   # x 更集中 → 沿 y 排 → 竖直
+        horizontal_side = side in ("above", "below")
+        # 左右侧要竖直排列；上下侧要水平排列。竖直 ⇔ k 为偶数
+        want_vertical = not horizontal_side
+        if vertical_pins != want_vertical:
+            allowed = (1, 3)
+        else:
+            allowed = (0, 2)
+    else:
+        allowed = (0, 1, 2, 3)
+
+    # 电源/接地脚的位置：它们**应该朝外**（远离芯片）。
+    # 晶振组就是靠这一条定朝向的：两颗负载电容的 GND 脚若指向芯片，
+    # 会直接插进芯片区域；旋转 180° 能甩到外侧但会打乱引脚顺序导致交叉，
+    # 所以还要允许**镜像**（见 Fragment.mirror_x）。
+    power_pts: list[tuple[float, float]] = []
+    for net, pins in (plan.ports or {}).items():
+        if net in chip_nets:
+            continue
+        if _role_of(net) in ("power", "gnd"):
+            power_pts.extend(pins)
+
+    best: tuple[tuple[int, float, float], int, bool] | None = None
+    for k in allowed:
+        for mirrored in (False, True):
+            if mirrored and not _can_mirror(plan):
+                continue
+            # 先比「减少交叉」，再比「接口脚朝向芯片」，最后比「电源脚朝外」
+            order = _order_score(plan, side, chip_nets, chip_pin_net, chip_pins, k,
+                                 mirrored=mirrored)
+            near = sum(_toward_chip(side, *_rot_about(px, py, cx, cy, k))
+                       for px, py in pts)
+            if mirrored:
+                # 镜像后 x 取反（相对中心），朝向芯片的投影随之取反
+                near = sum(_toward_chip(side, -(px - cx) + cx, py) for px, py in pts)
+            away = 0.0
+            if power_pts:
+                if mirrored:
+                    away = -sum(_toward_chip(side, -(px - cx) + cx, py)
+                                for px, py in power_pts)
+                else:
+                    away = -sum(_toward_chip(side, *_rot_about(px, py, cx, cy, k))
+                                for px, py in power_pts)
+            key = (order, round(near, 6), round(away, 6))
+            if best is None or key > best[0]:
+                best = (key, k, mirrored)
+    if best is None:
+        return 0, False
+    return best[1], best[2]
 
 
-def _orient_child(plan, side: str, chip_nets: set[str] | None = None) -> None:
+def _can_mirror(plan) -> bool:
+    """这个子块可以整体镜像吗？
+
+    只有**两脚件**（电阻/电容/晶振）镜像后语义不变。多脚器件（IC、连接器）
+    镜像会把引脚顺序反过来，与符号库的画法不符，不能乱翻。
+    """
+    return all(len(c.part.pins) <= 2 for c in plan.comps)
+
+
+def _orient_child(plan, side: str, chip_nets: set[str] | None = None,
+                  chip_pin_net: dict[str, str] | None = None,
+                  chip_pins: dict[str, tuple[float, float]] | None = None) -> None:
     """让子块的**引脚/主体朝向芯片**。
 
     分两种情况：
@@ -2262,13 +2511,55 @@ def _orient_child(plan, side: str, chip_nets: set[str] | None = None) -> None:
         if cur[0] * want[0] + cur[1] * want[1] < -0.5:
             plan.fragment.rotate(180.0)
         return
+    # 模板自带 aim（电源朝上 / GND 朝下 这类）的组**一律不转**：
+    # 它们的竖排形态本身就是设计意图，旋转只会把它转坏。
+    # 实测 P1 的用户 LED：R4+D2 这条链是 +3V3 → D2 → R4 → PC13，
+    # 只有 PC13 一个接口脚，于是被当成"单端元件"横向摆平，
+    # 两个 NLED_PC13 引脚还背对背，中间只能靠网名连。
+    if _has_slot_aim(plan):
+        return
     if chip_nets:
-        k = _best_child_rotation(plan, side, chip_nets)
+        k, mirrored = _best_child_rotation(plan, side, chip_nets,
+                                           chip_pin_net, chip_pins)
         if k:
             plan.fragment.rotate(90.0 * k)
+        if mirrored:
+            plan.fragment.mirror_x()
         return
     # 其余（去耦行等）一律不动：引脚朝向是模板精心设计的
     # （电源朝上、GND 朝下），整体旋转会把它们转坏。
+
+
+def _has_slot_aim(plan) -> bool:
+    """这个子块的模板是否是"夹在电源轨之间的竖直梯子"？
+
+    判据：模板给槽位写了 aim，且所有 aim 的角色**只有 power/gnd**。
+    这类组（led_branch、series_chain、decoupling_row…）的竖排形态是
+    模板作者写死的意图（电源朝上、GND 朝下），不该被容器的自动定向转成横躺。
+
+    **晶振必须排除在外**：它的 aim 是 ``('signal','left'/'right')``，
+    是横放器件，朝向必须由网表决定（否则两只脚会与芯片引脚顺序相反）。
+    """
+    try:
+        tpl = get_template(str(plan.template))
+    except Exception:
+        return False
+    slots = list(tpl.slots or ())
+    aims = [tuple(slot.aim) for slot in slots if slot.aim]
+    if not aims:
+        return False
+    for aim in aims:
+        for role, _direction in aim:
+            if role not in ("power", "gnd"):
+                return False
+    # 还必须是**竖排**结构（槽位在 y 上有层次，或重复步进沿 y）。
+    # 只靠 aim 判断会误伤 `row_2pin`：它的 aim 是 ``('gnd','down')``，
+    # 但那只是一个"两脚件竖放"的兜底朝向，整组是**横排**的一行。
+    # 实测 test2 的晶振用 row_2pin，被误判成梯子后禁止旋转，朝向又反了。
+    if len({round(slot.y, 3) for slot in slots}) > 1:
+        return True
+    return any((step[1] or 0.0) != 0.0 for step in (slot.step for slot in slots)
+               if step)
 
 
 def _fit_along(start: float, span: float, lo: float, hi: float,
@@ -2348,7 +2639,7 @@ def _layout_chip_container(ctx: SolveContext) -> Fragment:
 
     slots: list[_ChildSlot] = []
     used = {chip.ref}
-    for raw in ctx.children or []:
+    for raw in _expand_each(ctx.children or []):
         plan = ctx.plan_child(raw)
         used.update(c.ref for c in plan.comps)
         # 子块可自带 rotate：整体转 90° 的整数倍后再参与摆位。
@@ -2358,7 +2649,9 @@ def _layout_chip_container(ctx: SolveContext) -> Fragment:
         if rot_deg:
             plan.fragment.rotate(float(rot_deg))
         slot = _classify_child(plan, chip_pin_net, chip_pins, tpl.power_place,
-                               priority=raw.get("priority"))
+                               priority=raw.get("priority"),
+                               strict=bool(raw.get("strict")),
+                               radial=bool(raw.get("radial")))
         slots.append(slot)
 
     # 不归容器管的子块：逐个器件还原到原锚点与朝向（保持原位 = 一个字都不动）。
@@ -2428,11 +2721,35 @@ def _layout_chip_container(ctx: SolveContext) -> Fragment:
     #
     # 这样"必须贴近"只在**抢得到**的时候成立 —— 优先级高的先挑，
     # 优先级低的绕开，而不是把低优先级的硬塞到远离芯片的地方。
+    def _check_anchors(s: _ChildSlot,
+                       rect: tuple[float, float, float, float],
+                       ) -> tuple[float, float, float, float] | None:
+        """包围盒放得下还不够，**锚点也必须落在分区内**。
+
+        写入层按器件锚点判断归属（`_plan_add_component` / `move_component`），
+        而锚点不一定是包围盒中心 —— 20 脚排针的锚点就在一端。
+        实测 P1：J1 的包围盒在分区内、锚点却在分区外，
+        结果整批写入被拒（`J1 未归入目标分区`）。
+        """
+        dx = (rect[0] + rect[2]) / 2.0 - s.plan.center[0]
+        dy = (rect[1] + rect[3]) / 2.0 - s.plan.center[1]
+        for comp in s.plan.comps:
+            nx, ny = comp.x + dx, comp.y + dy
+            if not (inner[0] <= nx <= inner[2] and inner[1] <= ny <= inner[3]):
+                return None
+        return rect
+
     def try_place(s: _ChildSlot, side: str, ring: int,
-                  align: bool) -> tuple[float, float, float, float] | None:
-        """在给定侧/圈里找一个空位；``align`` 决定是否对齐接口脚。"""
+                  align: bool, clearance: float | None = None,
+                  ) -> tuple[float, float, float, float] | None:
+        """在给定侧/圈里找一个空位；``align`` 决定是否对齐接口脚。
+
+        ``clearance`` 可覆盖与该侧相邻子块的最小间距。**只靠网名连接的子块**
+        本身不需要贴近任何东西，留大一点间距反而更好读（用户明确要求）。
+        """
         w, h = s.plan.width, s.plan.height
         horizontal = side in ("left", "right")
+        clear = tpl.side_gap * 0.4 if clearance is None else clearance
         # 该侧已占到的外缘（内圈 = 芯片边，外圈 = 已放子块的最外缘）
         if horizontal:
             edge = chip_box[0] if side == "left" else chip_box[2]
@@ -2452,10 +2769,11 @@ def _layout_chip_container(ctx: SolveContext) -> Fragment:
             start = _fit_along(
                 want - h / 2.0, h, inner[1], inner[3], placed,
                 lambda v, x=x_center, ww=w, hh=h: (x - ww / 2.0, v, x + ww / 2.0, v + hh),
-                tpl.side_gap * 0.4)
+                clear)
             if start is None:
                 return None
-            return (x_center - w / 2.0, start, x_center + w / 2.0, start + h)
+            return _check_anchors(s, (x_center - w / 2.0, start,
+                                      x_center + w / 2.0, start + h))
 
         edge = chip_box[1] if side == "below" else chip_box[3]
         if ring > 1:
@@ -2473,10 +2791,11 @@ def _layout_chip_container(ctx: SolveContext) -> Fragment:
         start = _fit_along(
             want - w / 2.0, w, inner[0], inner[2], placed,
             lambda v, y=y_center, ww=w, hh=h: (v, y - hh / 2.0, v + ww, y + hh),
-            tpl.side_gap * 0.4)
+            clear)
         if start is None:
             return None
-        return (start, y_center - h / 2.0, start + w, y_center + h / 2.0)
+        return _check_anchors(s, (start, y_center - h / 2.0,
+                                  start + w, y_center + h / 2.0))
 
     # 显式 below 的子块先放：它们的位置是设计意图，不能被抢占。
     pending = [s for s in slots if s.side not in ("keep",)]
@@ -2491,7 +2810,164 @@ def _layout_chip_container(ctx: SolveContext) -> Fragment:
     # 接芯片的信号网集合：用来判断子块该朝哪边转。
     chip_nets = {n for n in chip_pin_net.values() if n and _role_of(n) == "signal"}
 
+    # ---- 芯片单端元件：**垂直严格对齐自己那个芯片脚**，重叠时水平扇出
+    #
+    # 这类元件只有一个脚接芯片（BOOT/模式的上下拉、偏置电容、串联匹配电阻），
+    # 放在"自己那只脚"旁边才有意义。走普通侧位竞争会被别的子块挤走，
+    # 反而拉长走线（实测 ADS1256 的 6 颗 33Ω 被挤到 400+ 单位外）。
+    #
+    # 避让只在**水平方向**做，纵向一律不动：
+    # 芯片引脚间距 10，而 0603 电阻本体高 12 —— 严格对齐时相邻本体必然压 2 个单位。
+    # 之前用沿边滑动（改 y）来避让，结果 6 颗电阻的纵向偏差越堆越大（最大 46），
+    # 「对齐引脚」这个初衷就丢了。改成水平错位：像网名扇出那样，
+    # 压住的那几颗往外挪一个本体长度，纵向仍精确落在引脚上。
+    column_done: set[int] = set()
+    radial = [s for s in pending if s.radial]
+    if radial:
+        radial.sort(key=lambda s: (s.target if s.target is not None else 0.0))
+        for s in radial:
+            side = s.side
+            if side not in ("left", "right", "below", "above"):
+                continue
+            _orient_child(s.plan, side, chip_nets, chip_pin_net, chip_pins)
+            w, h = s.plan.width, s.plan.height
+            horizontal = side in ("left", "right")
+            if horizontal:
+                base_x = (chip_box[0] - tpl.side_gap - w / 2.0 if side == "left"
+                          else chip_box[2] + tpl.side_gap + w / 2.0)
+                yc = s.target if s.target is not None else (chip_box[1] + chip_box[3]) / 2.0
+                step = w + 6.0                 # 一个本体长度 + 小间隙
+                offsets = [0.0]
+                for k in range(1, 8):
+                    offsets.append(-k * step if side == "left" else k * step)
+                best = None
+                for off in offsets:
+                    rect = (base_x + off - w / 2.0, yc - h / 2.0,
+                            base_x + off + w / 2.0, yc + h / 2.0)
+                    if rect[0] < inner[0] or rect[2] > inner[2]:
+                        continue
+                    if not any(rects_overlap(rect, o, tol=0.0) for o in placed):
+                        best = rect
+                        break
+                    if best is None:
+                        best = rect          # 兜底：记第一个越界内的位置
+                rect = best if best is not None else (
+                    base_x - w / 2.0, yc - h / 2.0, base_x + w / 2.0, yc + h / 2.0)
+            else:
+                base_y = (chip_box[1] - tpl.side_gap - h / 2.0 if side == "below"
+                          else chip_box[3] + tpl.side_gap + h / 2.0)
+                xc = s.target if s.target is not None else (chip_box[0] + chip_box[2]) / 2.0
+                step = h + 6.0
+                offsets = [0.0]
+                for k in range(1, 8):
+                    offsets.append(-k * step if side == "below" else k * step)
+                best = None
+                for off in offsets:
+                    rect = (xc - w / 2.0, base_y + off - h / 2.0,
+                            xc + w / 2.0, base_y + off + h / 2.0)
+                    if rect[1] < inner[1] or rect[3] > inner[3]:
+                        continue
+                    if not any(rects_overlap(rect, o, tol=0.0) for o in placed):
+                        best = rect
+                        break
+                    if best is None:
+                        best = rect
+                rect = best if best is not None else (
+                    xc - w / 2.0, base_y - h / 2.0, xc + w / 2.0, base_y + h / 2.0)
+            # 夹回分区内
+            dx = 0.0
+            dy = 0.0
+            if rect[0] < inner[0]:
+                dx = inner[0] - rect[0]
+            elif rect[2] > inner[2]:
+                dx = inner[2] - rect[2]
+            if rect[1] < inner[1]:
+                dy = inner[1] - rect[1]
+            elif rect[3] > inner[3]:
+                dy = inner[3] - rect[3]
+            s.plan.translate((rect[0] + rect[2]) / 2.0 + dx - s.plan.center[0],
+                             (rect[1] + rect[3]) / 2.0 + dy - s.plan.center[1])
+            s.side = side
+            s.ring = 1
+            placed.append(s.plan.bbox)
+            # 不计入 side_usage：径向元件是**贴着各自芯片脚**的，
+            # 不代表这一侧被占掉了一个位置。算进去会让同侧的晶振/复位
+            # 误以为没地方而逃到别的侧（实测 ADS1256 的晶振就被赶到右边）。
+            column_done.add(id(s))
+
+    # ---- 同一侧的 strict 子块**等距分布**
+    #
+    # 同侧 strict 子块：**先直接按等分带心定位并占位**，再让其余子块参与竞争。
+    #
+    # 只给 target 是不够的：后面的子块仍可能先抢占这些位置，把它们挤走
+    # （实测 4 个输出口里有一个被挤到外圈、间距变成 135/15/170）。
+    # 先占位就保证了"这一列就是这一列"。
+    strict_by_side: dict[str, list[_ChildSlot]] = {}
     for s in pending:
+        if s.strict and id(s) not in column_done:
+            strict_by_side.setdefault(s.side, []).append(s)
+    for side, group in strict_by_side.items():
+        # 单个 strict 子块也走这条路径：排针这类接口器件本来就该贴在分区边框上，
+        # 不必挤在芯片旁边（用户要求）。n==1 时等分点就是该侧的居中位置。
+        horizontal = side in ("left", "right")
+        lo, hi = (inner[1], inner[3]) if horizontal else (inner[0], inner[2])
+        n = len(group)
+        for j, s in enumerate(group):
+            center = lo + (hi - lo) * (j + 0.5) / n
+            s.target = center
+            _orient_child(s.plan, side, chip_nets, chip_pin_net, chip_pins)
+            w, h = s.plan.width, s.plan.height
+            # **贴分区边框**，而不是贴着芯片：
+            # strict 子块只靠网名对外连接，不需要靠近任何东西；
+            # 把边框这一圈让给它们，中间才腾得出来给必须贴近芯片的元件。
+            if horizontal:
+                xc = (inner[0] + BORDER_GAP + w / 2.0 if side == "left"
+                      else inner[2] - BORDER_GAP - w / 2.0)
+                rect = (xc - w / 2.0, center - h / 2.0, xc + w / 2.0, center + h / 2.0)
+            else:
+                yc = (inner[1] + BORDER_GAP + h / 2.0 if side == "below"
+                      else inner[3] - BORDER_GAP - h / 2.0)
+                rect = (center - w / 2.0, yc - h / 2.0, center + w / 2.0, yc + h / 2.0)
+            # 沿边滑动避让：万一和已放下的东西重叠，就近找空位，别硬压上去
+            if any(rects_overlap(rect, o, tol=0.0) for o in placed):
+                span = w if horizontal else h
+                low, high = (inner[0], inner[2]) if horizontal else (inner[1], inner[3])
+                start = _fit_along(
+                    (rect[0] if horizontal else rect[1]), span, low, high, placed,
+                    (lambda v, y=yc, ww=w, hh=h: (v, y - hh / 2.0, v + ww, y + hh))
+                    if horizontal else
+                    (lambda v, x=xc, ww=w, hh=h: (x - ww / 2.0, v, x + ww / 2.0, v + hh)),
+                    tpl.side_gap * 0.4)
+                if start is not None:
+                    if horizontal:
+                        rect = (start, rect[1], start + w, rect[3])
+                    else:
+                        rect = (rect[0], start, rect[2], start + h)
+                else:
+                    warnings.append(
+                        f"子块 {s.plan.label} 在 {side} 侧边框排不下，与其他元件重叠")
+            # 越界就夹回可用范围，绝不把器件放到分区外
+            dx = 0.0
+            dy = 0.0
+            if rect[0] < inner[0]:
+                dx = inner[0] - rect[0]
+            elif rect[2] > inner[2]:
+                dx = inner[2] - rect[2]
+            if rect[1] < inner[1]:
+                dy = inner[1] - rect[1]
+            elif rect[3] > inner[3]:
+                dy = inner[3] - rect[3]
+            s.plan.translate((rect[0] + rect[2]) / 2.0 + dx - s.plan.center[0],
+                             (rect[1] + rect[3]) / 2.0 + dy - s.plan.center[1])
+            s.side = side
+            s.ring = 1
+            placed.append(s.plan.bbox)
+            side_usage[side] = side_usage.get(side, 0) + 1
+            column_done.add(id(s))
+
+    for s in pending:
+        if id(s) in column_done:
+            continue
         primary = s.side
         # 候选枚举：**四侧全部平等参与**，但用"这一侧已经放了几组"做首要惩罚。
         #
@@ -2503,33 +2979,71 @@ def _layout_chip_container(ctx: SolveContext) -> Fragment:
         # 各组自然散开，交叉立刻减少（用户反馈的核心问题）。
         #
         # 排序：侧占用数 → 是否本侧 → 圈层 → 是否对齐接口脚 → 固定顺序（确定性）
+        #
+        # ``strict`` 时只在**本侧**挑位置：AI 明确要求"这 4 个等价输出口排成一列"
+        # 就不能被容量逻辑挤到别的侧去，否则读图顺序全乱。
         side_order = ("left", "right", "below", "above")
-        candidates = []
-        for side in side_order:
-            for ring in (1, 2):
-                for align in (True, False):
-                    candidates.append((
-                        side_usage.get(side, 0),           # 空侧优先
-                        0 if side == primary else 1,       # 其次本侧
-                        ring,                              # 内圈优先
-                        0 if align else 1,                 # 对齐优先
-                        side_order.index(side),            # 确定性
-                        side, ring, align,
-                    ))
-        candidates.sort()
 
-        chosen = None
-        for _u, _p, _r, _a, _i, side, ring, align in candidates:
-            # 朝向芯片：接了信号的要让**接口脚**贴着芯片（决定晶振本体在内侧
-            # 还是外侧）；没接信号的排针则背对就翻 180°。
-            # 必须在**试放之前**纠正：转向会改变宽高，先摆后转会让占位算错。
-            _orient_child(s.plan, side, chip_nets)
-            rect = try_place(s, side, ring, align)
-            if rect is not None:
-                chosen = (side, ring, rect)
-                break
+        def _attempt(sides: tuple[str, ...]) -> tuple[str, int, tuple] | None:
+            cands = []
+            for side in side_order:
+                if side not in sides:
+                    continue
+                for ring in (1, 2):
+                    for align in (True, False):
+                        cands.append((
+                            # **本侧优先于空侧**：接了芯片信号的子块放对面，
+                            # 走线必须横穿芯片或绕大圈。早先反过来（空侧优先）
+                            # 是为了把各组散开，但有了外圈可用之后，本侧放得下就该放本侧。
+                            0 if side == primary else 1,
+                            side_usage.get(side, 0),      # 同为本侧时再比拥挤度
+                            ring,                         # 内圈优先
+                            0 if align else 1,            # 对齐优先
+                            side_order.index(side),       # 确定性
+                            side, ring, align,
+                        ))
+            cands.sort()
+            for _u, _p, _r, _a, _i, side, ring, align in cands:
+                # 朝向芯片：接了信号的要让**接口脚**贴着芯片（决定晶振本体在内侧
+                # 还是外侧）；没接信号的排针则背对就翻 180°。
+                # 必须在**试放之前**纠正：转向会改变宽高，先摆后转会让占位算错。
+                _orient_child(s.plan, side, chip_nets, chip_pin_net, chip_pins)
+                # 降级到别的侧 = 对外只靠网名连接，没有"贴近"的必要，
+                # 反而应该拉开间距方便阅读（用户明确要求）。
+                clearance = (tpl.side_gap * 1.4 if side != primary
+                             else tpl.side_gap * 0.4)
+                rect = try_place(s, side, ring, align, clearance=clearance)
+                if rect is not None:
+                    return side, ring, rect
+            return None
+
+        chosen = _attempt((primary,) if s.strict else side_order)
+        if chosen is None and s.strict:
+            # 本侧确实放不下：退回普通逻辑（宁可换侧，也不能把器件丢在原点）
+            chosen = _attempt(side_order)
+            if chosen is not None:
+                warnings.append(
+                    f"子块 {s.plan.label} 指定了 {primary} 侧但放不下（分区不够长），"
+                    f"已临时换到 {chosen[0]} 侧；加高/加宽分区可保持成列")
         if chosen is None:
-            warnings.append(f"子块 {s.plan.label} 在分区内找不到位置")
+            # **兜底：沿分区底边找空位**。
+            # 绝不能像早先那样 `continue` —— 那样子块会停在模板局部坐标（原点附近），
+            # 写进工程就是一堆器件堆在 (0,0)，整批写入还会被拒
+            # （实测 test2 的 4 颗 VBUS 电容就这样卡在 (0,0)/(40,0)/(80,0)）。
+            warnings.append(f"子块 {s.plan.label} 在四侧都放不下，已排到分区底边")
+            s.side = "below"
+            _orient_child(s.plan, "below", chip_nets, chip_pin_net, chip_pins)
+            w, h = s.plan.width, s.plan.height
+            y_center = inner[1] + h / 2.0
+            start = _fit_along(
+                inner[0], w, inner[0], inner[2], placed,
+                lambda v, y=y_center, ww=w, hh=h: (v, y - hh / 2.0, v + ww, y + hh),
+                0.0)
+            rect = (start if start is not None else inner[0], y_center - h / 2.0,
+                    (start if start is not None else inner[0]) + w, y_center + h / 2.0)
+            s.plan.translate(((rect[0] + rect[2]) / 2.0) - s.plan.center[0],
+                             ((rect[1] + rect[3]) / 2.0) - s.plan.center[1])
+            placed.append(s.plan.bbox)
             continue
         side, ring, rect = chosen
         s.side = side
@@ -2962,6 +3476,90 @@ def _layout_osc_4pin_active(ctx: SolveContext) -> Fragment:
     return _finalize(comps, entries, instances, pin_net)
 
 
+def _fix_series_order(pairs: list[tuple[str, str]], by_ref: dict[str, Any],
+                      pin_net: dict[tuple[str, str], str],
+                      tpl: Template,
+                      warnings: list[str]) -> list[tuple[str, str]]:
+    """两脚串联模板：按**网表**决定谁占上端槽位。
+
+    坐标约定（很容易搞反，这里写死）：**页面 +y 向上**。
+    渲染器是 ``screen_y = y2 - y``，所以 y 越大＝画得越高。
+    据此 ``led_branch`` 的 ``resistor`` 槽（y=+40）在**上方**、``led`` 槽（y=-40）在下方，
+    与模板文档「电阻在上、LED 在下」一致。
+
+    但真实电路两种接法都有：
+
+        +5V → R → LED → GND      （电阻在上，模板默认）
+        +5V → LED → R → GND      （LED 在上，实测 SL2.1A 那页就是这种）
+
+    后者按默认摆会出现「上端元件接不到电源、下端接不到地」，
+    整条支路只能靠网名凑通，图形与电路相反。
+
+    判据：**上端槽位里的元件应该有电源脚，下端槽位里的应该有地脚**；
+    不满足就交换两个元件占的槽位。
+    """
+    if tpl.name != "led_branch" or len(pairs) != 2:
+        return pairs
+    by_slot = {slot: ref for ref, slot in pairs}
+    top_ref = by_slot.get("resistor")   # y=+40 → 页面在上
+    bottom_ref = by_slot.get("led")     # y=-40 → 页面在下
+    if not top_ref or not bottom_ref:
+        return pairs
+
+    def roles(ref: str) -> set[str]:
+        comp = by_ref.get(ref)
+        if comp is None:
+            return set()
+        return {_role_of(pin_net.get((ref, pin.number)))
+                for pin in comp.part.pins}
+
+    # 顺序判据：比较两个元件**外侧那端**属于什么类型的网，按
+    #
+    #     power > signal > gnd
+    #
+    # 打分，分高者占上端。这一条能覆盖 LED 串电阻的所有常见接法：
+    #
+    #   * 电源 → R → LED → 引脚      （拉电流：引脚低电平点亮）
+    #   * 引脚 → R → LED → 地        （灌电流：引脚高电平点亮）
+    #   * 电源 → R → LED → 地        （不受控的电源指示灯）
+    #   * 电源 → R →(中点接 PG)→ LED → 地
+    #                                 （PG 开漏时中点被拉低，LED 点亮）
+    #
+    # 前三种都能由外侧网直接分出上下；第四种的外侧是电源与地，
+    # 中点天然落在 R 与 LED 之间，顺序也不受影响。
+    #
+    # 早先按「上端必须有地脚才交换」判断，漏掉了第 2、4 类：
+    # P1 的 PC13 指示灯是 +3V3 → LED → R → PC13，上端只有信号脚，
+    # 规则不触发，LED 被压在电阻下面，共用的 NLED_PC13 要跨过元件本体（120 单位）。
+    def outer_rank(ref: str) -> int:
+        """该元件**外侧**（不与另一个元件相连的那端）的网类型打分。"""
+        comp = by_ref.get(ref)
+        if comp is None:
+            return -1
+        other = bottom_ref if ref == top_ref else top_ref
+        shared = {pin_net.get((ref, pin.number)) for pin in comp.part.pins}
+        mate = {pin_net.get((other, pin.number))
+                for pin in (by_ref.get(other).part.pins if by_ref.get(other) else [])}
+        # 与另一个元件共用的网就是"内侧"，剩下的才是外侧
+        outer = [net for net in shared if net and net not in mate]
+        if not outer:
+            return -1
+        best = 0
+        for net in outer:
+            role = _role_of(net)
+            best = max(best, 2 if role == "power" else (0 if role == "gnd" else 1))
+        return best
+
+    top_rank, bottom_rank = outer_rank(top_ref), outer_rank(bottom_ref)
+    if bottom_rank > top_rank:
+        warnings.append(
+            f"{tpl.name}：实际接法是「{bottom_ref} 在上、{top_ref} 在下」，"
+            f"与模板默认的「电阻在上」相反，已自动交换槽位"
+        )
+        return [(bottom_ref, "resistor"), (top_ref, "led")]
+    return pairs
+
+
 def _plan_group(raw_group: dict[str, Any], comps_by_ref: dict[str, Any],
                 pin_net: dict[tuple[str, str], str], nets: dict[str, list[str]],
                 net_groups: dict[str, list[tuple[str, str]]] | None = None,
@@ -2998,6 +3596,12 @@ def _plan_group(raw_group: dict[str, Any], comps_by_ref: dict[str, Any],
     by_ref = {c.ref: c for c in comps}
     pins_by_ref = {c.ref: [p.number for p in c.part.pins] for c in comps}
 
+    # 串联类模板按网表校正上下顺序（见 _fix_series_order）：
+    # 「电阻在上」只是模板默认，实际接法可能相反。
+    group_warnings: list[str] = []
+    if pairs:
+        pairs = _fix_series_order(pairs, by_ref, pin_net, tpl, group_warnings)
+
     # 槽位实例：按**相对依赖拓扑序**展开，repeat 槽位按分配顺序
     grouped: dict[str, list[str]] = {}
     for ref, slot_name in pairs:
@@ -3014,8 +3618,11 @@ def _plan_group(raw_group: dict[str, Any], comps_by_ref: dict[str, Any],
         """容器递归规划子块：与顶层走同一套解析，所以子块可以是任意模板。"""
         if not isinstance(raw_child, dict):
             raise TemplateError(f"分区 {label!r} 的 children 元素必须是对象")
-        return _plan_group(raw_child, comps_by_ref, pin_net, nets, net_groups, region,
-                           orig_poses=orig_poses)
+        child = _plan_group(raw_child, comps_by_ref, pin_net, nets, net_groups, region,
+                            orig_poses=orig_poses)
+        # 子块的告警要冒泡到父块，否则像"串联顺序被自动交换"这种提示会被吞掉
+        group_warnings.extend(child.fragment.warnings)
+        return child
 
     frag = solver(SolveContext(
         tpl=tpl, grouped=grouped, by_ref=by_ref,
@@ -3042,6 +3649,9 @@ def _plan_group(raw_group: dict[str, Any], comps_by_ref: dict[str, Any],
                      fragment=frag,
                      zone=[float(v) for v in zone] if zone else None)
     plan.place_explicit = place_explicit
+    # 组内产生的提示（如串联顺序被自动交换）要能传到上层报告里
+    if group_warnings:
+        frag.warnings.extend(group_warnings)
     # 容器的子块已经由容器摆好，不能再被组间拼装当成独立组搬一次
     if children:
         plan.place = "center"

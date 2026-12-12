@@ -29,7 +29,7 @@ from .geom import (
     PAD, abs_rect, body_bbox, est_cost, exit_dirs, manhattan, pin_bbox,
     point_seg_dist, rects_overlap, rotated_offsets, seg_hits_rect,
 )
-from .patterns import is_power
+from .patterns import is_power, is_gnd, flag_rotation
 
 #: 连接脚之间的直线距离候选（沿伙伴出线方向）。
 GAP_STEPS = (20.0, 30.0, 40.0, 55.0, 70.0, 90.0, 120.0, 160.0, 210.0, 280.0)
@@ -357,42 +357,78 @@ class GroupLayout:
 
     def place_free_row(self, comps: list, center_x: float, top: float,
                        gap: float = 28.0) -> list:
-        """没有信号连接的器件（去耦、纯电源件）：排成一行，水平等距。"""
+        """没有信号连接的器件（去耦、纯电源件）：排成一行，水平等距。
+
+        两个边界问题必须处理，否则器件会落到分区外、写入层直接拒绝：
+
+        1. **整行比分区还宽**时要换行。实测 17 器件的 RF 检波器页，无信号
+           排针被排到最后一行，行宽超出右边界。
+        2. **行的起点要夹进分区**。原来只在纵向（`y`）找空位，一旦横向
+           越界就永远修不好——`x` 从头到尾没被改过。
+        """
         placed = []
         if not comps:
             return placed
-        # 统一竖放：让"电源脚朝上、GND 脚朝下"这类约定由调用方给 rotation
+
         widths = []
         for c in comps:
             g = self._geom(c, c.rotation, c.mirror)
             widths.append(g.bbox[2] - g.bbox[0])
-        total = sum(widths) + gap * (len(comps) - 1)
-        cursor = center_x - total / 2
+
+        # 按可用宽度切成若干行
+        avail = max(self.inner[2] - self.inner[0], 1.0)
+        rows: list[tuple[list, float]] = []
+        cur: list = []
+        cur_w = 0.0
         for c, w in zip(comps, widths):
+            need = w if not cur else cur_w + gap + w
+            if cur and need > avail:
+                rows.append((cur, cur_w))
+                cur, cur_w = [c], w
+            else:
+                cur.append(c)
+                cur_w = need
+        if cur:
+            rows.append((cur, cur_w))
+
+        row_h = 0.0
+        for c in comps:
             g = self._geom(c, c.rotation, c.mirror)
-            x = cursor - g.bbox[0]
-            y = top - g.bbox[3]
-            rect = abs_rect(g.bbox, x, y)
-            if not self._inside(rect) or not self._anchor_inside(x, y) or any(
-                    rects_overlap(rect, o, tol=2.0) for o in self._obstacle_rects({c.ref})):
-                # 向下/向上找空行
-                ok = False
-                for shift in range(1, 40):
-                    for sign in (-1, 1):
-                        yy = y + sign * shift * 20.0
-                        r2 = abs_rect(g.bbox, x, yy)
-                        if self._inside(r2) and self._anchor_inside(x, yy) and not any(
-                                rects_overlap(r2, o, tol=2.0)
-                                for o in self._obstacle_rects({c.ref})):
-                            y = yy
-                            ok = True
+            row_h = max(row_h, g.bbox[3] - g.bbox[1])
+        row_pitch = row_h + 20.0
+
+        for row_index, (row, total) in enumerate(rows):
+            # 起点 = 居中后夹进分区，保证整行都在内部
+            lo = self.inner[0]
+            hi = max(lo, self.inner[2] - total)
+            cursor = min(max(center_x - total / 2, lo), hi)
+            row_top = top - row_index * row_pitch
+            for c in row:
+                g = self._geom(c, c.rotation, c.mirror)
+                x = cursor - g.bbox[0]
+                y = row_top - g.bbox[3]
+                rect = abs_rect(g.bbox, x, y)
+                if not self._inside(rect) or not self._anchor_inside(x, y) or any(
+                        rects_overlap(rect, o, tol=2.0) for o in self._obstacle_rects({c.ref})):
+                    # 纵向找空行；x 已被夹进分区，这里只需调 y
+                    ok = False
+                    for shift in range(1, 40):
+                        for sign in (-1, 1):
+                            yy = y + sign * shift * 20.0
+                            r2 = abs_rect(g.bbox, x, yy)
+                            if self._inside(r2) and self._anchor_inside(x, yy) and not any(
+                                    rects_overlap(r2, o, tol=2.0)
+                                    for o in self._obstacle_rects({c.ref})):
+                                y = yy
+                                ok = True
+                                break
+                        if ok:
                             break
-                    if ok:
-                        break
-                if not ok:
-                    return placed
-            placed.append(self._commit(c, c.rotation, c.mirror, x, y))
-            cursor += w + gap
+                    if not ok:
+                        # 这一颗放不下：不再整体放弃，继续尝试后面的
+                        continue
+                placed.append(self._commit(c, c.rotation, c.mirror, x, y))
+                cursor += (g.bbox[2] - g.bbox[0]) + gap
         return placed
 
 
@@ -413,18 +449,8 @@ def _is_header(comp) -> bool:
 
 
 def _flag_rotation(net: str, dx: float, dy: float) -> float:
-    """+3V3 默认向上，GND 默认向下；按出线方向旋转。"""
-    if net.upper() == "GND":
-        if dy < 0:
-            return 0.0
-        if dy > 0:
-            return 180.0
-        return 90.0 if dx > 0 else 270.0
-    if dy > 0:
-        return 0.0
-    if dy < 0:
-        return 180.0
-    return 270.0 if dx > 0 else 90.0
+    """电源/接地旗标朝向。实现在 patterns.flag_rotation，这里只做委托。"""
+    return flag_rotation(net, dx, dy)
 
 
 def _place_anchor(gl: GroupLayout, anchor) -> None:
