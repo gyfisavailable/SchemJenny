@@ -1,0 +1,42 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "MCP2210",
+  "aliases": ["MCP2210-I/SO", "MCP2210-I/SS", "MCP2210-I/MQ"],
+  "manufacturer": "Microchip",
+  "category": "usb_bridge",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/07_USBUART_USB转串口/MCP2210_USB转SPI_Microchip.pdf", "Pin Descriptions：VUSB 需就近陶瓷电容旁路；RST 不可悬空", "Typical Application：VDD 0.1uF"],
+  "pins": {
+    "VDD": {"function": "power", "note": "3.3V 或 5V"},
+    "VSS": {"function": "ground"},
+    "VUSB": {"function": "usb_power", "note": "USB 收发器电源，需就近陶瓷电容"},
+    "RST": {"function": "reset", "active": "low"},
+    "SCK": {"function": "spi_sck"},
+    "MOSI": {"function": "spi_mosi"},
+    "MISO": {"function": "spi_miso"},
+    "CS": {"function": "spi_cs"},
+    "D+": {"function": "usb_dp"},
+    "D-": {"function": "usb_dm"},
+    "GP0": {"function": "gpio"},
+    "GP6": {"function": "gpio"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "VDD",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册典型应用：VDD 就近 0.1uF；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VUSB",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "low",
+      "why": "手册：VUSB 需就近高质量陶瓷电容（未给具体值）"
+    }
+  ]
+}

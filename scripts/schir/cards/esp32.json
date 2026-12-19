@@ -1,0 +1,44 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "ESP32",
+  "aliases": ["ESP32-WROOM-32", "ESP32-WROVER", "ESP32-D0WD", "ESP32-PICO-D4"],
+  "manufacturer": "Espressif",
+  "category": "mcu",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/06_MCU_单片机/ESP32_Espressif_数据手册.pdf（中文版 v4.x）", "2.2 管脚描述：CHIP_PU（EN）为芯片使能，高电平有效", "2.4 Strapping 管脚：GPIO0/2/5/12/15 在复位时决定启动模式", "Power scheme：VDD3P3/VDDA 需 0.1uF 去耦"],
+  "pins": {
+    "CHIP_PU": {"function": "enable", "active": "high", "note": "模块上标 EN；高电平使能，需 RC 延时（典型 10k+1uF）"},
+    "VDD3P3": {"function": "power", "note": "3.3V 主电源"},
+    "VDDA": {"function": "power", "note": "模拟电源"},
+    "GPIO0": {"function": "boot", "active": "low", "note": "复位时为低进入下载模式；正常启动须为高"},
+    "GPIO2": {"function": "boot", "note": "启动时必须为低或悬空"},
+    "GPIO12": {"function": "boot", "note": "启动时影响 Flash 电压，须为低"},
+    "GPIO15": {"function": "boot", "note": "启动时须为高"},
+    "GND": {"function": "ground"}
+  },
+  "requirements": [
+    {
+      "kind": "control_level",
+      "pin": "CHIP_PU",
+      "expect": "high",
+      "confidence": "high",
+      "why": "CHIP_PU（EN）高电平使能芯片；被拉低或悬空则芯片不启动"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VDD3P3",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册电源方案要求 3.3V 电源就近 0.1uF 去耦（模块内部另有 10uF）；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    },
+    {
+      "kind": "control_level",
+      "pin": "GPIO0",
+      "expect": "high",
+      "confidence": "low",
+      "why": "GPIO0 复位时为低会进入串口下载模式；正常启动需上拉为高。若设计用按键拉低下载，本条会提示但不代表错误"
+    }
+  ]
+}

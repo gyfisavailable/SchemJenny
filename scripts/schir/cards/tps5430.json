@@ -1,0 +1,42 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "TPS5430",
+  "aliases": ["TPS5430DDA", "TPS5431"],
+  "manufacturer": "Texas Instruments",
+  "category": "dcdc",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/04_DCDC_开关电源/TPS5430_TI.pdf（SLVS632L）", "Pin Functions, p.4：BOOT 需 0.01uF 低 ESR 电容接到 PH；ENA 0.5V 以下停振、1.3V 以上启动", "Pin Functions：NC 脚无内部连接"],
+  "pins": {
+    "BOOT": {"function": "bootstrap", "note": "对 PH 接 0.01uF 低 ESR 电容"},
+    "VIN": {"function": "power_in", "note": "5.5~36V"},
+    "VSENSE": {"function": "feedback", "note": "1.221V 基准，接分压"},
+    "ENA": {"function": "enable", "active": "high", "note": "低于 0.5V 停振，高于 1.3V 启动"},
+    "PH": {"function": "switch_node"},
+    "GND": {"function": "ground"},
+    "NC": {"function": "no_connect"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "BOOT",
+      "min": "10nF",
+      "to": "PH",
+      "confidence": "high",
+      "why": "手册：BOOT 与 PH 之间必须接 0.01uF 低 ESR 自举电容，缺失则高边管无法驱动"
+    },
+    {
+      "kind": "control_level",
+      "pin": "ENA",
+      "expect": "high",
+      "confidence": "high",
+      "why": "手册：ENA 高于 1.3V 才启动开关，低于 0.5V 停止；悬空或拉低都会没有输出"
+    },
+    {
+      "kind": "no_connect",
+      "pin": "NC",
+      "confidence": "medium",
+      "why": "NC 脚无内部连接，应悬空"
+    }
+  ]
+}

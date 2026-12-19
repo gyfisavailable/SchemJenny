@@ -1,0 +1,51 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "STM32L431CBT6",
+  "aliases": ["STM32L431CB", "STM32L431CC", "STM32L431RCT6"],
+  "manufacturer": "STMicroelectronics",
+  "category": "mcu",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/06_MCU_单片机/STM32L431CB_ST.pdf", "NRST 引脚特性：低有效复位，内部上拉", "Boot modes：BOOT0=0 从主 Flash 启动", "Power supply schemes：VDDA 独立去耦"],
+  "pins": {
+    "NRST": {"function": "reset", "active": "low"},
+    "BOOT0": {"function": "boot", "active": "high"},
+    "VDD": {"function": "power"},
+    "VSS": {"function": "ground"},
+    "VDDA": {"function": "power"},
+    "VSSA": {"function": "ground"},
+    "VBAT": {"function": "power", "note": "不用备份域时接 VDD"}
+  },
+  "requirements": [
+    {
+      "kind": "control_level",
+      "pin": "NRST",
+      "expect": "high",
+      "confidence": "high",
+      "why": "NRST 低有效复位"
+    },
+    {
+      "kind": "pull",
+      "pin": "BOOT0",
+      "direction": "down",
+      "confidence": "high",
+      "why": "BOOT0 需为低才能从主 Flash 启动"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VDDA",
+      "min": "10nF",
+      "to": "GND",
+      "confidence": "high",
+      "why": "低功耗系列对模拟电源噪声敏感，须独立去耦"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VDD",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "每个 VDD 脚就近 100nF；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}

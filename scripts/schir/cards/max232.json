@@ -1,0 +1,66 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "MAX232",
+  "aliases": ["MAX232N", "MAX232DR", "MAX232IDR", "MAX202"],
+  "manufacturer": "Texas Instruments",
+  "category": "rs232_transceiver",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/08_Interface_接口与电平转换/MAX232_TI.pdf（SLLS047N）", "Pin Functions, p.中：C1+/C1-、C2+/C2- 分别为电荷泵电容两端；VS+/VS- 为泵输出", "Test Conditions 注：C1–C4 = 1uF（VCC=5V）；0.1uF 版本对应 MAX202E 系列"],
+  "pins": {
+    "C1+": {"function": "charge_pump"},
+    "C1-": {"function": "charge_pump"},
+    "C2+": {"function": "charge_pump"},
+    "C2-": {"function": "charge_pump"},
+    "VS+": {"function": "charge_pump_out", "note": "正泵输出，接储能电容到地"},
+    "VS-": {"function": "charge_pump_out", "note": "负泵输出，接储能电容到地"},
+    "VCC": {"function": "power", "note": "5V"},
+    "GND": {"function": "ground"},
+    "T1IN": {"function": "ttl_in"},
+    "T1OUT": {"function": "rs232_out"},
+    "R1IN": {"function": "rs232_in"},
+    "R1OUT": {"function": "ttl_out"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "C1+",
+      "min": "1uF",
+      "to": "C1-",
+      "confidence": "high",
+      "why": "手册：C1+ 与 C1- 之间接 1uF 电荷泵电容，缺失则 RS-232 电平无法建立"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "C2+",
+      "min": "1uF",
+      "to": "C2-",
+      "confidence": "high",
+      "why": "手册：C2+ 与 C2- 之间接 1uF 电荷泵电容"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VS+",
+      "min": "1uF",
+      "to": "GND",
+      "confidence": "high",
+      "why": "VS+ 为泵输出，需 1uF 储能电容到地"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VS-",
+      "min": "1uF",
+      "to": "GND",
+      "confidence": "high",
+      "why": "VS- 为负泵输出，需 1uF 储能电容到地"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VCC",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "VCC 就近 0.1uF 去耦；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}

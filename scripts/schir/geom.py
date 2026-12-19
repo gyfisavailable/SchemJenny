@@ -240,3 +240,40 @@ def est_bends(p: tuple[float, float], e_p: tuple[float, float],
               q: tuple[float, float], e_q: tuple[float, float]) -> int:
     """只取折弯数（兼容旧调用）。"""
     return est_cost(p, e_p, q, e_q)[0]
+
+
+def dominant_exit_dir(part, rotation: float, mirror: bool = False):
+    """多脚件的主要出线方向：引脚最多的那一侧（单位向量）。
+
+    排针 / Type-C 这类多脚件通常只有一侧有大量引脚；布局时让这一侧
+    朝向电路内部，连线更短也更顺。没有引脚时返回 None。
+    """
+    dirs = exit_dirs(part, rotation, mirror)
+    if not dirs:
+        return None
+    counts: dict[tuple[float, float], int] = {}
+    for d in dirs.values():
+        k = (round(float(d[0]), 3), round(float(d[1]), 3))
+        counts[k] = counts.get(k, 0) + 1
+    return max(counts, key=counts.get)
+
+
+def inward_rotation(part, allowed=(0.0, 90.0, 180.0, 270.0),
+                    target=None, pos=None, mirror: bool = False) -> float:
+    """在候选旋转里选一个：让主要引脚侧朝 target 方向。
+
+    ``target`` 是电路内部参考点，``pos`` 是器件位置；不给时退化为第一个候选。
+    """
+    best = None
+    for rot in allowed:
+        dom = dominant_exit_dir(part, rot, mirror)
+        if dom is None:
+            continue
+        score = 0.0
+        if target is not None and pos is not None:
+            vx, vy = target[0] - pos[0], target[1] - pos[1]
+            n = (vx * vx + vy * vy) ** 0.5 or 1.0
+            score = dom[0] * vx / n + dom[1] * vy / n
+        if best is None or score > best[0] + 1e-9:
+            best = (score, rot)
+    return best[1] if best is not None else allowed[0]

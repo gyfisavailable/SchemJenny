@@ -21,6 +21,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .conn import Netlist, solve
+from .geom import inward_rotation
 from .ir import Part, Pin, Region, SchematicIR, build_ir, region_size_for_pins, transform_point
 from .patterns import Pattern, detect_patterns, pattern_map, is_gnd, flag_rotation
 from .project import Project
@@ -215,8 +216,19 @@ def _place(components: list[DesignComponent], region: Region) -> None:
     row_top = inner_y2
     row_h = 0.0
     last_rank: int | None = None
+    center_xy = ((inner_x1 + inner_x2) / 2.0, (inner_y1 + inner_y2) / 2.0)
 
     for comp in sorted(components, key=rank):
+        if len(comp.part.pins) >= 4:
+            # 多脚件（排针/Type-C…）：主要引脚侧朝区域中心（朝内）
+            w0 = comp.bbox[2] - comp.bbox[0]
+            h0 = comp.bbox[3] - comp.bbox[1]
+            est = (cursor_x + w0 / 2.0, row_top - h0 / 2.0)
+            rot = inward_rotation(comp.part, target=center_xy, pos=est,
+                                  mirror=comp.mirror)
+            if abs(rot - comp.rotation) > 1e-9:
+                comp.rotation = float(rot)
+                comp.bbox = _bbox(comp.part, comp.rotation, comp.mirror)
         x0, y0, x1, y1 = comp.bbox
         w, h = x1 - x0, y1 - y0
         if w > inner_x2 - inner_x1 or h > inner_y2 - inner_y1:
@@ -257,6 +269,11 @@ LAYOUT_GAP_PRESETS: tuple[tuple[float, ...], ...] = (
     (60.0, 70.0, 80.0, 95.0, 110.0, 130.0, 160.0, 200.0, 240.0, 290.0),
     (75.0, 85.0, 95.0, 110.0, 125.0, 145.0, 175.0, 215.0, 255.0, 300.0),
 )
+
+#: 走「多候选布局」(_best_layout：逐组间距真跑一遍布线打分取最优) 的 anchor 最小引脚数。
+#: 原门槛 16 太高：5 脚 LDO 这类小芯片模块永远落到简单行式 _place，摆得挤。
+#: 降到 5 后，小芯片模块也能享用多候选布局。
+BEST_LAYOUT_MIN_PINS = 5
 
 
 def _clone_components(components: list[DesignComponent]) -> list[DesignComponent]:
@@ -865,6 +882,7 @@ def _place_mcu(
         raise ValueError(f"主器件 {anchor.ref} 放不下")
     a_left, a_right = anchor.x + x0, anchor.x + x1
     a_top, a_bottom = anchor.y + y1, anchor.y + y0
+    a_cx, a_cy = (a_left + a_right) / 2.0, (a_top + a_bottom) / 2.0
     pin_pos: dict[str, tuple[float, float]] = {}
     for pin in anchor.part.pins:
         dx, dy = _local_offset(anchor.part, pin)
@@ -1225,6 +1243,17 @@ def _place_mcu(
     rest.sort(key=lambda c: (0 if c.ref.upper().startswith("U") else 1, c.ref))
     if rest:
         rest_left = min(inner_x2 - 200, max(a_left + 200, inner_x1 + 180))
+        # 多脚件（排针/Type-C…）：主要引脚侧朝主芯片（朝内）
+        for comp in rest:
+            if len(comp.part.pins) >= 4:
+                w0 = comp.bbox[2] - comp.bbox[0]
+                h0 = comp.bbox[3] - comp.bbox[1]
+                est = (rest_left + w0 / 2.0, inner_y1 + 80 + h0 / 2.0)
+                rot = inward_rotation(comp.part, target=(a_cx, a_cy), pos=est,
+                                      mirror=comp.mirror)
+                if abs(rot - comp.rotation) > 1e-9:
+                    comp.rotation = float(rot)
+                    comp.bbox = _bbox(comp.part, comp.rotation, comp.mirror)
         try:
             placer.place_row(rest, rest_left, inner_y1 + 80, inner_x2)
         except ValueError:
@@ -1364,7 +1393,9 @@ def _flags_to_drop(ir: SchematicIR, page: str, region: Region) -> list[str]:
     return out
 
 
-def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool = True) -> DesignPlan:
+def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool = True,
+                      region_override: Region | None = None,
+                      allow_existing_refs: set[str] | None = None) -> DesignPlan:
     ir = build_ir(project)
     page = str(spec.get("page") or "")
     region_ref = str(spec.get("region") or "")
@@ -1377,14 +1408,20 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
     if not isinstance(raw_comps, list) or not raw_comps:
         plan.errors.append("components 必须是非空数组")
         return plan
-    # 纯重排（existing）允许不给 nets：只是挪位置，不需要重新声明连接关系。
+    # 纯重排（existing）允许不给 nets：只是挪位置，不必重新声明连接关系。
     if not isinstance(nets, dict) or not nets:
         nets = {}
         if plan.layout_mode != "existing":
             plan.errors.append("nets 必须是非空对象")
             return plan
 
-    region = next((r for r in ir.regions if (r.id == region_ref or r.label == region_ref) and (not page or r.page == page)), None)
+    if region_override is not None:
+        # 模块替换：在「模块自己的子区域」里复用整套布局/布线，但那个子区域
+        # 并不是页面上真实存在的 RECT 分区（落盘时归到包含它的真实分区里）。
+        region = region_override
+        page = page or region.page
+    else:
+        region = next((r for r in ir.regions if (r.id == region_ref or r.label == region_ref) and (not page or r.page == page)), None)
     if region is None:
         plan.errors.append(f"找不到分区：{region_ref!r}；先用 schpage.py 建页/分区")
         return plan
@@ -1445,9 +1482,11 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
         if not template_ref:
             plan.errors.append(f"components[{idx}] 需要 ref 和 template（或 library）")
             continue
-        if ir.part_by_ref(ref) and plan.layout_mode != "rebuild":
+        if (ir.part_by_ref(ref) and plan.layout_mode != "rebuild"
+                and ref not in (allow_existing_refs or set())):
             # rebuild 模式下位号"已存在"是常态：那一份会被 clear_region 清掉再重建。
             # 其它模式撞位号是真错误（会写出两个同名器件）。
+            # allow_existing_refs：模块替换时旧模块的位号先删后加（同一批 edit 计划里）。
             plan.errors.append(f"位号重复：{ref}")
             continue
         template = ir.part_by_ref(template_ref)
@@ -1468,6 +1507,17 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
     for comp in components:
         comp.priority = _priority_of(comp.ref, comp.part)
     plan.components = components
+
+    # 「一级分区一主芯片」提示：同区有多个 U/IC 时，布局器只会把其中一个当
+    # anchor（其余像外围件摆——比如两颗同型号 LDO）。建议拆分区 / 用 layout_groups。
+    from .semantics import is_chip as _is_chip
+    _chips = sorted({c.ref for c in components
+                     if _is_chip(replace(c.part, ref=c.ref))})
+    if len(_chips) > 1:
+        plan.warnings.append(
+            f"一级分区 {region.label or region.id} 内有 {len(_chips)} 个主芯片"
+            f"（{'、'.join(_chips[:8])}）；布局只把其中一个当 anchor，建议一区一主芯片"
+            "（拆分区，或用 layout_groups 划二级分区各放一颗）")
 
     total_pins = sum(len(c.part.pins) for c in components)
     tier, tw, th = region_size_for_pins(total_pins)
@@ -1586,7 +1636,7 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
             led_branches = [p for p in patterns if p.kind == "led_branch"]
             if led_branches and len(led_branches) * 2 == len(components):
                 _place_led_array(components, patterns, region)
-            elif len(anchor.part.pins) >= 16:
+            elif len(anchor.part.pins) >= BEST_LAYOUT_MIN_PINS:
                 # 多候选布局：每组间距都真跑一遍布线，按结果打分取最优
                 picked = _best_layout(components, patterns, region, expected,
                                       spec, {f.value for f in ir.flags}, group_map)

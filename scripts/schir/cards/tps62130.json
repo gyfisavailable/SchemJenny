@@ -1,0 +1,48 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "TPS62130",
+  "aliases": ["TPS62130A", "TPS62131", "TPS62132", "TPS62133", "TPS62130RGTR"],
+  "manufacturer": "Texas Instruments",
+  "category": "dcdc",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/04_DCDC_开关电源/TPS62130_TI.pdf（SLVSAG7F）", "Pin Functions, p.3：EN 高=使能，且内部下拉（悬空即关断）；SS/TR 外接电容设定软启动", "9.2.2.2.2.3 Soft-Start Capacitor：典型 3.3nF", "Pin Functions：PG 开漏，需上拉"],
+  "pins": {
+    "PVIN": {"function": "power_in", "note": "3~17V，与 AVIN 同源"},
+    "AVIN": {"function": "power_in"},
+    "SW": {"function": "switch_node"},
+    "VOS": {"function": "output_sense"},
+    "FB": {"function": "feedback"},
+    "EN": {"function": "enable", "active": "high", "note": "内部下拉，悬空=关断"},
+    "SS/TR": {"function": "soft_start", "note": "对地电容设定启动时间，典型 3.3nF"},
+    "PG": {"function": "power_good", "note": "开漏输出，使用时需上拉"},
+    "DEF": {"function": "config", "note": "低=标称输出，高=标称+5%"},
+    "FSW": {"function": "config", "note": "低≈2.5MHz，高≈1.25MHz"},
+    "PGND": {"function": "ground"},
+    "AGND": {"function": "ground"}
+  },
+  "requirements": [
+    {
+      "kind": "control_level",
+      "pin": "EN",
+      "expect": "high",
+      "confidence": "high",
+      "why": "手册：EN 高电平使能，且引脚内部下拉——悬空会被下拉成关断状态"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "SS/TR",
+      "min": "1nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册 9.2.2.2.2.3：外接电容决定软启动时间，典型 3.3nF；完全不接会失去软启动控制"
+    },
+    {
+      "kind": "pull",
+      "pin": "PG",
+      "direction": "up",
+      "confidence": "medium",
+      "why": "PG 为开漏输出，需要上拉电阻才能读到电源良好信号（不用 PG 时可忽略）"
+    }
+  ]
+}

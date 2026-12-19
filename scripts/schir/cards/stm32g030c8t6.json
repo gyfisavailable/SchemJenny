@@ -1,0 +1,49 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "STM32G030C8T6",
+  "aliases": ["STM32G030C8", "STM32G030F6", "STM32G030K8"],
+  "manufacturer": "STMicroelectronics",
+  "category": "mcu",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/06_MCU_单片机/STM32G030C8_ST.pdf", "Figure 19. Recommended NRST pin protection：NRST 低有效复位", "Boot modes / option bytes：nBOOT_SEL 与 BOOT0 共同决定启动区域，默认 BOOT0=0 从主 Flash 启动", "Power supply schemes：VDDA 与 VDD 分开去耦"],
+  "pins": {
+    "NRST": {"function": "reset", "active": "low"},
+    "BOOT0": {"function": "boot", "active": "high", "note": "默认从主 Flash 启动需为低"},
+    "VDD": {"function": "power", "note": "含 VDD/VDDA 两组"},
+    "VSS": {"function": "ground"},
+    "VDDA": {"function": "power"}
+  },
+  "requirements": [
+    {
+      "kind": "control_level",
+      "pin": "NRST",
+      "expect": "high",
+      "confidence": "high",
+      "why": "NRST 低有效复位；悬空/被拉低会导致无法启动"
+    },
+    {
+      "kind": "pull",
+      "pin": "BOOT0",
+      "direction": "down",
+      "confidence": "high",
+      "why": "BOOT0=0（配合 nBOOT_SEL 默认值）才从主 Flash 启动"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VDDA",
+      "min": "10nF",
+      "to": "GND",
+      "confidence": "high",
+      "why": "VDDA 需独立去耦，否则 ADC 精度下降"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VDD",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "每个 VDD 脚就近 100nF；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}

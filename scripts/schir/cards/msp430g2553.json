@@ -1,0 +1,35 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "MSP430G2553",
+  "aliases": ["MSP430G2553IN20", "MSP430G2452", "MSP430G2231"],
+  "manufacturer": "Texas Instruments",
+  "category": "mcu",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/06_MCU_单片机/MSP430G2553_TI.pdf", "Terminal Functions：RST/NMI 带内部上拉，低有效复位", "Typical Application：VCC 就近 0.1uF 旁路"],
+  "pins": {
+    "DVCC": {"function": "power", "note": "1.8~3.6V"},
+    "DVSS": {"function": "ground"},
+    "AVCC": {"function": "power", "note": "模拟电源，与 DVCC 同源"},
+    "AVSS": {"function": "ground"},
+    "RST/NMI": {"function": "reset", "active": "low", "note": "低有效复位，内部上拉；兼 SBW 调试 TDIO"},
+    "TEST": {"function": "test", "note": "SBW 调试 TCK，生产时可接 GND 或悬空"}
+  },
+  "requirements": [
+    {
+      "kind": "control_level",
+      "pin": "RST/NMI",
+      "expect": "high",
+      "confidence": "medium",
+      "why": "低有效复位；虽有内部上拉，但外部被拉低或短路会让芯片一直复位"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "DVCC",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册典型应用：DVCC 就近 0.1uF 旁路；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}

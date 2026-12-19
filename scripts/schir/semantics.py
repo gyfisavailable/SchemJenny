@@ -245,6 +245,18 @@ def part_kind(part: Part) -> str:
     return "unknown"
 
 
+_CHIP_REF = re.compile(r"^(?:U|IC)\d")
+
+
+def is_chip(part: Part) -> bool:
+    """是否「主芯片」：位号 U/IC+数字（排针/连接器/二极管/海量阻容都不算）。
+
+    不用 ``part_kind(part) == "ic"``：USB1（Type-C）这类位号会被引脚启发式
+    判成 ic；而且多单元芯片（同 ref 出现多次，如 ZYNQ 的 U7 单元）要按位号去重。
+    """
+    return bool(_CHIP_REF.match((part.ref or "").upper().strip()))
+
+
 # ---------------------------------------------------------------------------
 # 网络性质
 # ---------------------------------------------------------------------------

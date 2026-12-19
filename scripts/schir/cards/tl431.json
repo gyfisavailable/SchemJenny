@@ -1,0 +1,17 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "TL431",
+  "aliases": ["TL432", "TL431A", "TL431B", "TL431ACDBZR", "TL431ILP"],
+  "manufacturer": "Texas Instruments",
+  "category": "voltage_reference",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/05_VoltageRef_基准源/TL431_TI.pdf（SLVS543S）", "Recommended Operating Conditions：阴极电流 IKA 1mA~100mA", "Pin Functions：REF / ANODE / CATHODE"],
+  "pins": {
+    "REF": {"function": "reference", "note": "2.495V 基准输入，接分压或直接接阴极构成 2.5V 基准"},
+    "ANODE": {"function": "ground"},
+    "CATHODE": {"function": "output", "note": "并联调整端；工作电流须落在 1~100mA"}
+  },
+  "requirements": [
+  ]
+}

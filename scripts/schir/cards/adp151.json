@@ -1,0 +1,42 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "ADP151",
+  "aliases": ["ADP151AUJZ-3.3", "ADP151ACPZ-3.3", "ADP151AUJZ-1.8"],
+  "manufacturer": "Analog Devices",
+  "category": "ldo",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/03_LDO_线性稳压/ADP151_ADI.pdf", "Features, p.1：stable with 1uF ceramic input and output capacitors", "Specifications：EN 逻辑高 ≥1.2V、低 ≤0.4V，内部下拉 2.6MΩ"],
+  "pins": {
+    "VIN": {"function": "power_in"},
+    "VOUT": {"function": "power_out"},
+    "GND": {"function": "ground"},
+    "EN": {"function": "enable", "active": "high", "note": "内部 2.6MΩ 下拉，悬空即关断"},
+    "NC": {"function": "no_connect"}
+  },
+  "requirements": [
+    {
+      "kind": "control_level",
+      "pin": "EN",
+      "expect": "high",
+      "confidence": "high",
+      "why": "EN ≥1.2V 使能；内部下拉会让悬空的 EN 变成低电平，芯片一直关断"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VOUT",
+      "min": "1uF",
+      "to": "GND",
+      "confidence": "high",
+      "why": "手册：1uF 陶瓷输出电容即可稳定（超低噪声，容值不宜过大）"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VIN",
+      "min": "1uF",
+      "to": "GND",
+      "confidence": "high",
+      "why": "手册：输入端同样要求 1uF 陶瓷电容"
+    }
+  ]
+}

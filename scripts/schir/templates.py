@@ -66,6 +66,8 @@ W_AXIAL = 6.0
 W_DIST = 0.05
 #: series_parallel 里「入口朝上游、出口朝下游」的偏好权重。
 W_FLOW = 12.0
+#: 多脚件「引脚多的一侧朝内」的偏好权重（低于 aim / 流程偏好）。
+W_INWARD = 10.0
 
 
 class TemplateError(ValueError):
@@ -719,7 +721,25 @@ def _score_orientation(comp, rot: float, mirror: bool, slot_xy: tuple[float, flo
         if best is not None:
             axial += W_AXIAL if best[0] == 0 else 0.0
             dist += best[1]
-    return (aim_score, axial, dist, 0.0)
+
+    # 多脚件（排针 / Type-C …）：引脚多的一侧应朝内——朝已放置伙伴的
+    # 分布中心（还没有伙伴时取模板原点）。没有显式 aim 时才启用，
+    # 有 aim 的槽位方向已由模板指定。
+    inward = 0.0
+    if len(comp.part.pins) >= 4 and not aim:
+        cnt = Counter((round(v[0], 3), round(v[1], 3)) for v in exits.values())
+        if cnt:
+            side = cnt.most_common(1)[0][0]
+            pts = [p for v in placed_pins.values() for p in v]
+            if pts:
+                tx = sum(p[0] for p in pts) / len(pts)
+                ty = sum(p[1] for p in pts) / len(pts)
+            else:
+                tx, ty = 0.0, 0.0
+            vx, vy = tx - slot_xy[0], ty - slot_xy[1]
+            n = (vx * vx + vy * vy) ** 0.5 or 1.0
+            inward = W_INWARD * (side[0] * vx + side[1] * vy) / n
+    return (aim_score + inward, axial, dist, 0.0)
 
 
 @dataclass

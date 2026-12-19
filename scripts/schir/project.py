@@ -29,6 +29,7 @@ class PageRef:
     schematic: str
     page: str
     path: str
+    board: str = ""
 
     @property
     def key(self) -> str:
@@ -76,9 +77,19 @@ class Project:
         with open(eprj3_path, encoding="utf-8") as fh:
             index = json.load(fh)
         root = os.path.dirname(eprj3_path)
-        universal = UniversalSettings.from_dict(
-            (index.get("config") or {}).get("settings", {}).get("UNIVERSAL", {}).get("data")
-        )
+        # 老格式：config 是 dict（settings.UNIVERSAL.data 里放连通性开关）；
+        # 新版 EDA v4 的 folder 工程：config 是一段行日志字符串（BOARD/ CONFIG 文档），
+        # 里面没有 UNIVERSAL 设置 → 用默认值。
+        cfg = index.get("config")
+        if isinstance(cfg, str):
+            try:
+                cfg = json.loads(cfg)
+            except (ValueError, TypeError):
+                cfg = None
+        universal_data = None
+        if isinstance(cfg, dict):
+            universal_data = (cfg.get("settings") or {}).get("UNIVERSAL", {}).get("data")
+        universal = UniversalSettings.from_dict(universal_data)
         proj = cls(path=eprj3_path, index=index, universal=universal)
         proj.pages = proj._discover_pages(root)
         return proj
@@ -96,13 +107,113 @@ class Project:
             sdir = os.path.join(sch_root, schematic)
             if not os.path.isdir(sdir):
                 continue
+            board = self._board_of_schematic(sdir)
             for fn in sorted(os.listdir(sdir)):
                 if not fn.lower().endswith(".esch2"):
                     continue
                 fpath = os.path.join(sdir, fn)
                 page_name = self._page_title(fpath) or os.path.splitext(fn)[0]
-                pages.append(PageRef(schematic=schematic, page=page_name, path=fpath))
+                pages.append(PageRef(schematic=schematic, page=page_name,
+                                     path=fpath, board=board))
         return pages
+
+    @staticmethod
+    def _board_of_schematic(sdir: str) -> str:
+        """从原理图目录的 ``.ecfg`` 里取 META.board（板 uuid）。
+
+        新版多板工程：``sch/<原理图>/<原理图>.ecfg`` 的 META 带 ``board`` 字段，
+        指向索引 ``profile.boards`` 里的一块板。旧工程没有这个字段 → 返回 ""。
+        """
+        try:
+            cfgs = [f for f in os.listdir(sdir) if f.lower().endswith(".ecfg")]
+        except OSError:
+            return ""
+        for fn in sorted(cfgs):
+            try:
+                text = open(os.path.join(sdir, fn), encoding="utf-8").read()
+            except OSError:
+                continue
+            for line in text.splitlines():
+                if "||" not in line:
+                    continue
+                head, _, payload = line.partition("||")
+                try:
+                    h = json.loads(head)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(h, dict) or h.get("type") != "META":
+                    continue
+                try:
+                    pl = json.loads(payload.rstrip("|"))
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(pl, dict) and pl.get("board"):
+                    return str(pl["board"])
+        return ""
+
+    # ---- 板级过滤 ---------------------------------------------------------
+
+    def board_titles(self) -> dict[str, str]:
+        """board uuid -> 标题（来自 index.profile.boards）。"""
+        prof = self.index.get("profile") or {}
+        boards = prof.get("boards") if isinstance(prof, dict) else None
+        out: dict[str, str] = {}
+        if isinstance(boards, dict):
+            for uid, b in boards.items():
+                if isinstance(b, dict):
+                    out[str(uid)] = str(b.get("title") or uid)
+        return out
+
+    def boards(self) -> list[dict[str, Any]]:
+        """返回 [{uuid, title, pages:[page key...]}]（按页序）。"""
+        titles = self.board_titles()
+        order: list[str] = []
+        pages_of: dict[str, list[str]] = {}
+        for pg in self.pages:
+            bid = pg.board or ""
+            if bid not in pages_of:
+                pages_of[bid] = []
+                order.append(bid)
+            pages_of[bid].append(pg.key)
+        out = []
+        for bid in order:
+            out.append({"uuid": bid,
+                        "title": titles.get(bid) or (bid or "（未分板）"),
+                        "pages": pages_of[bid]})
+        return out
+
+    def board_of_page(self, page_key: str) -> str:
+        pg = next((p for p in self.pages if p.key == page_key), None)
+        return pg.board if pg is not None else ""
+
+    def restrict(self, board: str | None = None,
+                 pages: list[str] | None = None) -> "Project":
+        """只保留某块板（uuid 或标题，大小写不敏感）或指定页的 Project 视图。"""
+        sel = list(self.pages)
+        if board:
+            want = board.strip().lower()
+            titles = self.board_titles()
+            hit_uuid = [p.board for p in sel
+                        if p.board and p.board.lower() == want]
+            hit_title = [p.board for p in sel
+                         if (titles.get(p.board) or "").lower() == want]
+            target = (hit_uuid or hit_title or [""])[0]
+            if not target:
+                known = "、".join(f"{b['title']}({b['uuid']})" for b in self.boards())
+                raise ValueError(f"找不到板 {board!r}；现有板：{known}")
+            sel = [p for p in sel if p.board == target]
+        if pages:
+            want_keys = set(pages)
+            sel = [p for p in sel if p.key in want_keys]
+        return Project(path=self.path, index=self.index,
+                       universal=self.universal, pages=sel)
+
+    def for_page(self, page_key: str) -> "Project":
+        """按图页所属的板收窄：多板工程里做单页分析时不要跨板合并。"""
+        b = self.board_of_page(page_key)
+        if not b:
+            return self
+        return self.restrict(board=b)
 
     @staticmethod
     def _page_title(path: str) -> str | None:

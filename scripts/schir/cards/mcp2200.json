@@ -1,0 +1,42 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "MCP2200",
+  "aliases": ["MCP2200-I/SO", "MCP2200-I/SS", "MCP2200-I/MQ"],
+  "manufacturer": "Microchip",
+  "category": "usb_uart",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/07_USBUART_USB转串口/MCP2200_Microchip.pdf（DS20002228E）", "Pin Descriptions：VUSB “Should be locally bypassed with a high-quality ceramic capacitor”", "Typical Application：VDD 0.1uF 去耦，VUSB 就近旁路"],
+  "pins": {
+    "VDD": {"function": "power", "note": "3.0~5.5V"},
+    "VSS": {"function": "ground"},
+    "VUSB": {"function": "usb_power", "note": "USB 收发器电源（内部接 3.3V），需就近陶瓷电容"},
+    "RST": {"function": "reset", "active": "low", "note": "外部必须偏置，不可悬空"},
+    "TX": {"function": "uart_tx"},
+    "RX": {"function": "uart_rx"},
+    "D+": {"function": "usb_dp"},
+    "D-": {"function": "usb_dm"},
+    "OSC1": {"function": "clock_in", "note": "12MHz 晶振"},
+    "OSC2": {"function": "clock_out"},
+    "GP0/SSPND": {"function": "gpio"},
+    "GP1/USBCFG": {"function": "gpio"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "VDD",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册典型应用：VDD 就近 0.1uF 去耦；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VUSB",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "low",
+      "why": "手册：VUSB 必须就近用高质量陶瓷电容旁路（未给具体值，0.1~0.47uF 为通行取值）"
+    }
+  ]
+}

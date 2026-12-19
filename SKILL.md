@@ -26,6 +26,21 @@ license: MIT
 
 核心主张：**先证明“哪里有问题”，再只改该改的，并证明“其余没被动过”。**
 
+**不在本 Skill 范围内**：从手册/图片识别电路（图像 → 网表）。这部分交给别的 skill；
+本 Skill 只提供**导入接口**（`schemjenny.circuit/1`，见 `references/circuit-import.md`），
+外部识别结果可以直接导入并接入已有的布局/布线管线。
+
+## 开发约定（当前阶段）
+
+- **允许结果不完美**：当前处于开发阶段，不要求每一次都得到"完美不出错"的结果。
+  允许最后的结果暴露问题（报错、告警、可读性差、缺件等）——暴露出来再修，
+  比为了"一次成功"而隐藏问题更有价值。
+- **测试工程可直接改**：`stm32f103c8t6_AIG_copy` 等测试工程就是试验场，
+  可以直接在其上修改/写入，**不需要备份**。需要保留回退点时用版本库或临时副本即可。
+- **改已有图尽量不动原布局**：对已有原理图做修改时尽量不移动原有器件、不绕动
+  原有导线；**新增电路另外找位置**（用模板定朝向与相对位置，在分区内找空位，
+  见 `add_group`）。局部重排需专门流程，暂不支持。
+
 ## 适用场景
 
 在以下情况使用本 Skill：
@@ -131,6 +146,33 @@ python "<skill-dir>/scripts/schdesign.py" "<工程.eprj3>" --spec design.templat
 
 # 已有电路重新布局（不新建器件，只移动 + 删旧线）
 python "<skill-dir>/scripts/schdesign.py" "<工程.eprj3>" --spec design.existing.json --apply --yes
+
+# 按需修改已有原理图（改值/改属性/改网名 + 增删元件 + 断脚/改接，带差量校验；默认 dry-run）
+python "<skill-dir>/scripts/schpatch.py" "<工程.eprj3>" --spec patch.json
+python "<skill-dir>/scripts/schpatch.py" "<工程.eprj3>" --spec patch.json --apply --yes
+
+# 导入外部识别结果（schemjenny.circuit/1，见 references/circuit-import.md）
+python "<skill-dir>/scripts/schimport.py" circuit.json
+python "<skill-dir>/scripts/schimport.py" circuit.json --project "<工程.eprj3>" \
+    --page Schematic1/P1 --region REG_P1 --out design.json
+
+# 自动一级分区：没有手画 RECT 框时按功能推断分区（默认只推断；--apply 要求框不重叠且页上无框）
+python "<skill-dir>/scripts/schpart.py" "<工程.eprj3>" --page Schematic1/P1
+python "<skill-dir>/scripts/schpart.py" "<工程.eprj3>" --page Schematic1/P1 --json parts.json
+python "<skill-dir>/scripts/schpart.py" "<工程.eprj3>" --page Schematic1/P1 --apply --yes
+
+# 模块接口契约：导出各一级分区的端口（边界网 + 内外引脚 + 对端模块），改完内部后校验
+# （见 references/module-interface.md）
+python "<skill-dir>/scripts/schmodule.py" "<工程.eprj3>" --page Schematic1/P1 --json contract.json
+python "<skill-dir>/scripts/schmodule.py" "<工程.eprj3>" --page Schematic1/P1 --check contract.json
+
+# 通用模块替换（接口保持型）：按 design.json 的写法给新网表，在模块区域内复用布局/布线重建
+python "<skill-dir>/scripts/schreplace.py" "<工程.eprj3>" --spec replace.json
+python "<skill-dir>/scripts/schreplace.py" "<工程.eprj3>" --spec replace.json --apply --yes
+
+# 多板工程：按板过滤 / 多单元大器件（ZYNQ bank）同一颗芯片校验 / 悬空脚设计意图豁免
+python "<skill-dir>/scripts/schchip.py" "<工程.eprj3>" --board ZYNQ7020_V1 --ref U7
+python "<skill-dir>/scripts/schcheck.py" "<工程.eprj3>" --board ZYNQ7020_V1 --waivers waivers.json
 ```
 
 `schcheck` 退出码：`0` 无 error；`1` 存在 error（`--strict` 时 warning 也算）；`2` 参数或读取错误。
@@ -144,8 +186,15 @@ python "<skill-dir>/scripts/schdesign.py" "<工程.eprj3>" --spec design.existin
    - **error**：优先修。L0 error 是几何/网表确定性问题；L2 error 是已复核知识卡明确违反手册要求。
    - **warning**：逐条确认。L1 是通用启发式，可能因设计意图而合法；L2 warning 可能来自未复核或中低置信卡片。
    - **info**：提示性信息，不代表缺陷。例如手工焊接模式下的标注值/料号不一致。
-5. 需要交付时同时生成 `--json` 和 `--md`；JSON 用于后续处理，Markdown 用于人读。
-6. 报告中的每条问题都带规则号、位号/引脚、位置和说明；有分区标签时也会标出所属功能区。不要把“规则没报”当成“设计一定正确”，只说明当前规则集未发现。
+5. **可设计意图的 error（如 `L0.FLOATING_PIN` 悬空脚）走 WAIVER 审查环节**，不要一律当缺陷（未用的复用脚、预留排针空脚等在设计上是成立的）：
+   ```bash
+   python "<skill-dir>/scripts/schcheck.py" "<工程.eprj3>" --board <板> --waiver-draft waivers.draft.json
+   # AI 读草稿（含 pin_names / partId / message）逐条判断：设计上可接受就填 reason / confidence（high/medium/low）
+   python "<skill-dir>/scripts/schcheck.py" "<工程.eprj3>" --board <板> --waivers waivers.draft.json
+   ```
+   命中的 error 降级为 warning（evidence 记 waived / waive_reason / waive_confidence）；剩下的 error 才是要修的。草稿格式 `schema=schemwaivers/1`，`waivers[]` 按 (rule,page,ref,pins) 匹配，`candidates[]` 是逐脚明细供 AI 审查。
+6. 需要交付时同时生成 `--json` 和 `--md`；JSON 用于后续处理，Markdown 用于人读。
+7. 报告中的每条问题都带规则号、位号/引脚、位置和说明；有分区标签时也会标出所属功能区。不要把“规则没报”当成“设计一定正确”，只说明当前规则集未发现。
 
 ## 工作流 B：AI 语义审查
 
@@ -609,7 +658,7 @@ references/
 
 ## 内置知识卡
 
-当前包含：`SGM5100`、`STM32F103C8T6`、`TPS7A2033`、`ADA4937-1`、`LD39050`。卡片位于 `scripts/schir/cards/`，可继续增量添加。
+`scripts/schir/cards/` 下内置 **61 张**器件知识卡（运放/比较器/LDO/DC-DC/MCU/USB 转串口/RS-485/CAN/电平转换/传感器/ADC 等），其中 57 张来自常用器件资料卡整理，其余 4 张为原有（ADA4937-1、LD39050、SGM5100、TPS7A2033）。清单见 `scripts/schir/cards/README.md`，可继续增量添加；用 `python scripts/schcheck.py --check-cards` 校验。
 
 ## 参考
 
@@ -619,4 +668,6 @@ references/
 - 受控修正：`references/fix-workflow.md`
 - 区域化编辑：`references/edit-workflow.md`
 - 网表驱动设计：`references/design-workflow.md`
+- 外部电路识别结果的导入接口：`references/circuit-import.md`
+- 已有原理图的按需修改与差量校验：`references/patch-workflow.md`
 - 许可证：MIT

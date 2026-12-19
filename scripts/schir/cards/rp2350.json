@@ -1,0 +1,53 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "RP2350",
+  "aliases": ["RP2350A", "RP2350B", "SC1512"],
+  "manufacturer": "Raspberry Pi",
+  "category": "mcu",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/06_MCU_单片机/RP2350_RaspberryPi.pdf", "Section 6.1 Power Supplies：DVDD 两个近稳压器脚各 100nF、最远脚 4.7uF", "VREG_VIN 需 4.7uF 到地；USB_OTP_VDD 100nF；ADC_AVDD 100nF"],
+  "pins": {
+    "DVDD": {"function": "power", "note": "1.1V 内核电源（内部稳压器或外部供给）"},
+    "VREG_VIN": {"function": "power_in", "note": "内部稳压器输入"},
+    "VREG_LX": {"function": "switch_node", "note": "内部稳压器开关节点，接电感"},
+    "USB_OTP_VDD": {"function": "power", "note": "USB/OTP 电源"},
+    "ADC_AVDD": {"function": "power", "note": "ADC 模拟电源"},
+    "IOVDD": {"function": "power", "note": "IO 电源"},
+    "GND": {"function": "ground"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "DVDD",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册 6.1：靠稳压器的两个 DVDD 脚各接 100nF；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VREG_VIN",
+      "min": "4.7uF",
+      "to": "GND",
+      "confidence": "high",
+      "why": "手册：VREG_VIN 需 4.7uF 到地"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "USB_OTP_VDD",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册：USB_OTP_VDD 需 100nF 就近去耦；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "ADC_AVDD",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册：ADC_AVDD 需 100nF 就近去耦；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}

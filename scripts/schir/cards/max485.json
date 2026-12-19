@@ -1,0 +1,30 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "MAX485",
+  "aliases": ["MAX481", "MAX483", "MAX487", "MAX1487", "MAX485ESA", "MAX485CPA"],
+  "manufacturer": "Analog Devices (Maxim)",
+  "category": "rs485_transceiver",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/08_Interface_接口与电平转换/MAX485_MAX1487_ADI.pdf", "Pin Description：RO/RE(低有效)/DE(高有效)/DI；A、B 为差分总线", "Typical Operating Circuit：总线两端需 120Ω 终端电阻"],
+  "pins": {
+    "RO": {"function": "rx_out"},
+    "RE": {"function": "rx_enable", "active": "low", "note": "低有效接收使能；与 DE 常短接由一根方向线控制"},
+    "DE": {"function": "tx_enable", "active": "high"},
+    "DI": {"function": "tx_in"},
+    "A": {"function": "bus_pos"},
+    "B": {"function": "bus_neg"},
+    "VCC": {"function": "power", "note": "5V"},
+    "GND": {"function": "ground"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "VCC",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "VCC 就近 0.1uF 去耦，RS-485 收发翻转时电流冲击较大；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}

@@ -1,0 +1,44 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "LM393",
+  "aliases": ["LM393B", "LM2903", "LM2903B", "LM293", "LM193", "LM393DR"],
+  "manufacturer": "Texas Instruments",
+  "category": "comparator",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/02_Comparator_比较器/LM393_TI.pdf（SLCS005AH）", "Description, p.中：输出为开集电极（open-collector），需外部上拉才能得到逻辑高", "Application 章节：典型应用给出 Rpullup（5.1k）"],
+  "pins": {
+    "OUT1": {"function": "output", "note": "开集输出，必须外接上拉"},
+    "OUT2": {"function": "output", "note": "开集输出，必须外接上拉"},
+    "IN1-": {"function": "input_neg"},
+    "IN1+": {"function": "input_pos"},
+    "IN2-": {"function": "input_neg"},
+    "IN2+": {"function": "input_pos"},
+    "V+": {"function": "power", "note": "2~36V"},
+    "GND": {"function": "ground"}
+  },
+  "requirements": [
+    {
+      "kind": "pull",
+      "pin": "OUT1",
+      "direction": "up",
+      "confidence": "high",
+      "why": "开集电极输出只能下拉，没有上拉电阻时输出永远是低/高阻，读不到逻辑高"
+    },
+    {
+      "kind": "pull",
+      "pin": "OUT2",
+      "direction": "up",
+      "confidence": "high",
+      "why": "同上，第二路比较器输出同样需要上拉"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "V+",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册：电源脚 0.1uF 旁路；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}

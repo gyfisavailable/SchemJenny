@@ -1,0 +1,30 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "TL072",
+  "aliases": ["TL072A", "TL072B", "TL072H", "TL072M", "TL072C", "TL074", "TL071"],
+  "manufacturer": "Texas Instruments",
+  "category": "opamp",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/01_OpAmp_运放/TL072_TI.pdf", "Pin Functions 表：DIP-8 双运放为 1OUT/1IN-/1IN+/VCC-/2IN+/2IN-/2OUT/VCC+，无 NC 脚（单运放 TL071 的 NC 脚标注 Do not connect）", "Layout：电源脚 0.1uF 旁路"],
+  "pins": {
+    "1OUT": {"function": "output"},
+    "1IN-": {"function": "input_neg"},
+    "1IN+": {"function": "input_pos"},
+    "2OUT": {"function": "output"},
+    "2IN-": {"function": "input_neg"},
+    "2IN+": {"function": "input_pos"},
+    "VCC+": {"function": "power"},
+    "VCC-": {"function": "ground"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "VCC+",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册：电源脚就近接 0.1uF 陶瓷旁路电容，抑制高阻电源耦合噪声；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}

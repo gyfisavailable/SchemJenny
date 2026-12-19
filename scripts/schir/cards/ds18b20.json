@@ -1,0 +1,24 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "DS18B20",
+  "aliases": ["DS18B20+", "DS18B20U", "DS18B20Z", "DS18S20"],
+  "manufacturer": "Analog Devices (Maxim)",
+  "category": "sensor",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/09_Sensor_传感器与检测/DS18B20_ADI.pdf", "Overview, p.1：“The control line requires a weak pullup resistor”（典型 4.7k）", "Pin Description：GND / DQ / VDD（寄生供电时 VDD 接 GND）"],
+  "pins": {
+    "DQ": {"function": "data", "note": "单总线数据线，需弱上拉；寄生供电时靠该线取电"},
+    "VDD": {"function": "power", "note": "3.0~5.5V；寄生供电模式接 GND"},
+    "GND": {"function": "ground"}
+  },
+  "requirements": [
+    {
+      "kind": "pull",
+      "pin": "DQ",
+      "direction": "up",
+      "confidence": "high",
+      "why": "手册：单总线控制线必须有弱上拉电阻（典型 4.7k）；没有上拉时总线无法拉高，读不到器件"
+    }
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "CP2102N",
+  "aliases": ["CP2102N-A02-GQFN24", "CP2102N-A02-GQFN20", "CP2102N-A01-GQFN28"],
+  "manufacturer": "Silicon Labs",
+  "category": "usb_uart",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/07_USBUART_USB转串口/CP2102N_Silabs.pdf", "Pin Definitions：RSTb 内置上拉但“In all cases, a 1 kΩ pull-up on the RSTb pin is recommended”", "Typical Connection：VREGIN 4.7uF + 0.1uF；VDD 1uF；VIO 视电平"],
+  "pins": {
+    "VDD": {"function": "power", "note": "3.3V 稳压输出/输入"},
+    "VREGIN": {"function": "power_in", "note": "稳压器输入，5V 或 3.3V"},
+    "VIO": {"function": "power", "note": "IO 电源，可 1.71~VDD"},
+    "VSS": {"function": "ground"},
+    "RSTb": {"function": "reset", "active": "low", "note": "低有效复位，推荐 1k 上拉"},
+    "TXD": {"function": "uart_tx"},
+    "RXD": {"function": "uart_rx"},
+    "D+": {"function": "usb_dp"},
+    "D-": {"function": "usb_dm"},
+    "SUSPENDb": {"function": "status"},
+    "WAKEUP": {"function": "control"}
+  },
+  "requirements": [
+    {
+      "kind": "pull",
+      "pin": "RSTb",
+      "direction": "up",
+      "confidence": "high",
+      "why": "手册明确：“In all cases, a 1 kΩ pull-up on the RSTb pin is recommended”，无上拉可能导致上位机复位异常"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VREGIN",
+      "min": "4.7uF",
+      "to": "GND",
+      "confidence": "high",
+      "why": "手册典型连接：VREGIN 4.7uF 并 0.1uF"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VDD",
+      "min": "1uF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "VDD 端 1uF 保证稳压环路稳定"
+    }
+  ]
+}

@@ -1,0 +1,39 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "ADS1115",
+  "aliases": ["ADS1113", "ADS1114", "ADS1115IDGSR", "ADS1115IDGST"],
+  "manufacturer": "Texas Instruments",
+  "category": "adc",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/10_ADC_DAC_模数转换/ADS1115_TI.pdf（SBAS444E）", "Pin Functions：ADDR 选择 4 个 I2C 地址（GND/VDD/SDA/SCL），不可任意电平", "Pin Functions：ALERT/RDY 为开漏输出，使用时需上拉"],
+  "pins": {
+    "AIN0": {"function": "analog_in"},
+    "AIN1": {"function": "analog_in"},
+    "AIN2": {"function": "analog_in"},
+    "AIN3": {"function": "analog_in"},
+    "ADDR": {"function": "address", "note": "只能接 GND/VDD/SDA/SCL 之一（对应 0x48~0x4B），接其他电平地址非法"},
+    "ALERT/RDY": {"function": "interrupt", "note": "开漏输出，不用可悬空，用则需上拉"},
+    "SDA": {"function": "i2c_sda"},
+    "SCL": {"function": "i2c_scl"},
+    "VDD": {"function": "power", "note": "2.0~5.5V"},
+    "GND": {"function": "ground"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "VDD",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "VDD 就近 0.1uF 去耦，16 位精度对电源噪声敏感；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    },
+    {
+      "kind": "pull",
+      "pin": "SDA",
+      "direction": "up",
+      "confidence": "medium",
+      "why": "I2C 总线需上拉电阻（典型 4.7k）"
+    }
+  ]
+}

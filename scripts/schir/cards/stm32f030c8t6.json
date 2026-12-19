@@ -1,0 +1,50 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "STM32F030C8T6",
+  "aliases": ["STM32F030C8", "STM32F030CCT6", "STM32F030C6T6"],
+  "manufacturer": "STMicroelectronics",
+  "category": "mcu",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/06_MCU_单片机/STM32F030C8_ST.pdf", "NRST 引脚特性与推荐保护电路：低有效复位", "Boot modes：BOOT0=0 从主 Flash 启动", "Power supply schemes：VDDA 独立去耦（10nF+1uF），VDD 每脚 100nF"],
+  "pins": {
+    "NRST": {"function": "reset", "active": "low"},
+    "BOOT0": {"function": "boot", "active": "high"},
+    "VDD": {"function": "power"},
+    "VSS": {"function": "ground"},
+    "VDDA": {"function": "power"},
+    "VSSA": {"function": "ground"}
+  },
+  "requirements": [
+    {
+      "kind": "control_level",
+      "pin": "NRST",
+      "expect": "high",
+      "confidence": "high",
+      "why": "NRST 低有效复位，正常工作必须为高"
+    },
+    {
+      "kind": "pull",
+      "pin": "BOOT0",
+      "direction": "down",
+      "confidence": "high",
+      "why": "BOOT0 悬空时电平不确定，可能误入 ISP 启动"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VDDA",
+      "min": "10nF",
+      "to": "GND",
+      "confidence": "high",
+      "why": "模拟电源需独立去耦（10nF+1uF）"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VDD",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "每个 VDD 脚就近 100nF；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}

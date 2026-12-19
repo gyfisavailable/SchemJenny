@@ -1,0 +1,29 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "AD620",
+  "aliases": ["AD620AN", "AD620AR", "AD620BR", "AD620BN"],
+  "manufacturer": "Analog Devices",
+  "category": "instrumentation_amp",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/01_OpAmp_运放/AD620_ADI.pdf", "CONNECTION DIAGRAM, Figure 1：RG 1/8、-IN 2、+IN 3、-VS 4、REF 5、OUTPUT 6、+VS 7", "PRODUCT DESCRIPTION：G=1 时 RG 两脚开路（RG=∞）；REF 需低阻驱动"],
+  "pins": {
+    "RG": {"function": "gain_set", "note": "1、8 之间接 Rg；G=1 时开路"},
+    "-IN": {"function": "input_neg"},
+    "+IN": {"function": "input_pos"},
+    "+VS": {"function": "power", "note": "±2.3~±18V"},
+    "-VS": {"function": "ground"},
+    "REF": {"function": "reference", "note": "参考端，应低阻驱动（通常接 GND 或 ADC 地）"},
+    "OUTPUT": {"function": "output"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "+VS",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册：电源脚就近 0.1uF 旁路，双电源时正负电源各一只；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}

@@ -1,33 +1,52 @@
 {
   "schema": "schemjenny.device_card/1",
   "part": "STM32F103C8T6",
-  "aliases": ["STM32F103C8T6TR"],
-  "manufacturer": "ST",
+  "aliases": ["STM32F103C8", "STM32F103CBT6", "STM32F103C8T6TR"],
+  "manufacturer": "STMicroelectronics",
   "category": "mcu",
   "reviewed": true,
   "confidence": "high",
-  "sources": ["STM32F103x8/xB 数据手册：NRST 低有效复位；BOOT0 决定启动模式"],
+  "sources": ["datasheet/06_MCU_单片机/STM32F103C8_ST.pdf", "Table 14 NRST pin characteristics / Figure. Recommended NRST pin protection：NRST 低有效复位、内部上拉", "Section Boot modes：BOOT0 决定启动区域，从主 Flash 启动时 BOOT0 必须为低", "Power supply schemes：VDDA 经 10nF+1uF 去耦，VDD 每脚 100nF"],
   "pins": {
-    "NRST":  {"function": "reset", "active": "low"},
-    "BOOT0": {"function": "boot", "active": "high"},
-    "VBAT":  {"function": "power"},
-    "VDDA":  {"function": "power"},
-    "VDD":   {"function": "power"},
-    "VSS":   {"function": "ground"},
-    "VSSA":  {"function": "ground"}
+    "NRST": {"function": "reset", "active": "low", "note": "低有效复位，内部弱上拉"},
+    "BOOT0": {"function": "boot", "active": "high", "note": "0=主 Flash 启动；1=系统存储器（ISP）"},
+    "BOOT1": {"function": "boot", "active": "low", "note": "与 PB2 复用，通常下拉"},
+    "VBAT": {"function": "power", "note": "不用 RTC/备份域时应接 VDD"},
+    "VDD": {"function": "power"},
+    "VSS": {"function": "ground"},
+    "VDDA": {"function": "power", "note": "模拟电源，须独立去耦"},
+    "VSSA": {"function": "ground"}
   },
   "requirements": [
     {
-      "kind": "control_level", "pin": "NRST", "expect": "high", "confidence": "high",
-      "why": "NRST 低有效复位，正常工作时必须保持高电平"
+      "kind": "control_level",
+      "pin": "NRST",
+      "expect": "high",
+      "confidence": "high",
+      "why": "NRST 低有效复位，被拉低或悬空导致无内部上拉时芯片一直处于复位"
     },
     {
-      "kind": "pull", "pin": "BOOT0", "direction": "down", "confidence": "high",
-      "why": "BOOT0 下拉才能从主 Flash 启动；悬空或拉高会进入系统存储器启动"
+      "kind": "pull",
+      "pin": "BOOT0",
+      "direction": "down",
+      "confidence": "high",
+      "why": "BOOT0 为低才从主 Flash 启动；悬空或拉高会进入系统存储器（ISP）启动，程序不跑"
     },
     {
-      "kind": "decoupling", "pin": "VDDA", "min": "10nF", "to": "GND", "confidence": "medium",
-      "why": "VDDA 为模拟电源，需要独立去耦"
+      "kind": "decoupling",
+      "pin": "VDDA",
+      "min": "10nF",
+      "to": "GND",
+      "confidence": "high",
+      "why": "VDDA 为 ADC/模拟电源，需与 VDD 分开去耦（典型 10nF+1uF）"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VDD",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "每个 VDD 脚就近 100nF；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
     }
   ]
 }

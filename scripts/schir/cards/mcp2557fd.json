@@ -1,0 +1,36 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "MCP2557FD",
+  "aliases": ["MCP2558FD", "MCP2557FD-H/MF", "MCP2557FDT-H/MF"],
+  "manufacturer": "Microchip",
+  "category": "can_transceiver",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/08_Interface_接口与电平转换/MCP2557FD_CANFD_Microchip.pdf", "1.6.4 SILENT MODE, p.中：“applying a high level to the ‘S’ pin (pin 8)” 进入静默模式，发送器被禁用", "Pin Descriptions：TXD/RXD/STBY(S)/CANH/CANL"],
+  "pins": {
+    "TXD": {"function": "tx_in"},
+    "RXD": {"function": "rx_out"},
+    "S": {"function": "mode_select", "active": "high", "note": "8 脚 STBY：高=静默（只收不发），低=正常"},
+    "CANH": {"function": "bus_pos"},
+    "CANL": {"function": "bus_neg"},
+    "VDD": {"function": "power", "note": "5V"},
+    "VSS": {"function": "ground"}
+  },
+  "requirements": [
+    {
+      "kind": "control_level",
+      "pin": "S",
+      "expect": "low",
+      "confidence": "high",
+      "why": "手册 1.6.4：S 脚（8 脚）为高时进入 Silent 模式，发送器被禁用、总线只收不发；正常通信必须把该脚接低"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VDD",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "VDD 就近 0.1uF 去耦；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}

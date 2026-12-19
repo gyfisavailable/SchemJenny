@@ -1,0 +1,36 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "DRV8871",
+  "aliases": ["DRV8871DDAR", "DRV8871DDA"],
+  "manufacturer": "Texas Instruments",
+  "category": "motor_driver",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/11_Driver_Audio_驱动与音频/DRV8871_TI.pdf（SLVSCY9B）", "Pin Functions：ILIM 接电阻到地设定限流；“Connect a resistor to ground to set the current chopping threshold”", "Pin Functions：VM 需就近大容量旁路电容；VM 6.5~45V"],
+  "pins": {
+    "VM": {"function": "power", "note": "6.5~45V 电机电源，需 bulk 电容"},
+    "GND": {"function": "ground"},
+    "IN1": {"function": "control_in"},
+    "IN2": {"function": "control_in"},
+    "OUT1": {"function": "motor_out"},
+    "OUT2": {"function": "motor_out"},
+    "ILIM": {"function": "current_limit", "note": "接电阻到地设定斩波限流；不可悬空"}
+  },
+  "requirements": [
+    {
+      "kind": "pull",
+      "pin": "ILIM",
+      "direction": "down",
+      "confidence": "high",
+      "why": "手册：ILIM 必须接电阻到地设定限流阈值；悬空时限流点不确定，电机堵转可能烧毁驱动"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VM",
+      "min": "10uF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册 9.1 Bulk Capacitance：所需容量取决于电机电流、电源内阻与走线电感，未给固定值；10uF 为通行起点，故按 warning 处理"
+    }
+  ]
+}

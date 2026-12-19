@@ -1,0 +1,51 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "MCP2221A",
+  "aliases": ["MCP2221A-I/ST", "MCP2221A-I/SL", "MCP2221"],
+  "manufacturer": "Microchip",
+  "category": "usb_uart",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/07_USBUART_USB转串口/MCP2221A_Microchip.pdf（DS20005565B）", "Pin Descriptions：VUSB 需就近陶瓷电容旁路；RST 不可悬空", "Typical Application：VDD 0.1uF"],
+  "pins": {
+    "VDD": {"function": "power", "note": "3.0~5.5V"},
+    "VSS": {"function": "ground"},
+    "VUSB": {"function": "usb_power", "note": "USB 收发器电源，需就近陶瓷电容"},
+    "RST": {"function": "reset", "active": "low"},
+    "TXD": {"function": "uart_tx"},
+    "RXD": {"function": "uart_rx"},
+    "SCL": {"function": "i2c_scl"},
+    "SDA": {"function": "i2c_sda"},
+    "D+": {"function": "usb_dp"},
+    "D-": {"function": "usb_dm"},
+    "GP0": {"function": "gpio"},
+    "GP1": {"function": "gpio"},
+    "GP2": {"function": "gpio"},
+    "GP3": {"function": "gpio"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "VDD",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册典型应用：VDD 就近 0.1uF；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VUSB",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "low",
+      "why": "手册：VUSB 需就近高质量陶瓷电容（未给具体值，0.1~0.47uF 为通行取值）"
+    },
+    {
+      "kind": "pull",
+      "pin": "SCL",
+      "direction": "up",
+      "confidence": "medium",
+      "why": "I2C 主机时钟线为开漏，需要上拉电阻（典型 4.7k）；不用 I2C 功能时可忽略"
+    }
+  ]
+}

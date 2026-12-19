@@ -598,9 +598,46 @@ def _check_control_pins(ctx: _Ctx) -> list[Issue]:
 # 入口
 # ---------------------------------------------------------------------------
 
+def _check_region_chip_count(ctx: _Ctx) -> list[Issue]:
+    """一级分区（RECT 框）内建议只放一个主芯片。
+
+    布局器只把一个主芯片当 anchor（按信号就近摆其它器件）；同区再放一个同级
+    芯片，它会被当成外围件（比如两颗同型号 LDO，一颗居中、一颗像外围）——
+    既不好看也不好读。这里给 warning（启发式，不是 error）：建议拆分区，或用
+    layout_groups 在一级分区里划二级分区、每颗一颗。
+    """
+    from ..semantics import is_chip
+
+    by_region: dict[str, list[Part]] = defaultdict(list)
+    for p in ctx.ir.real_parts:
+        if p.region_id:
+            by_region[p.region_id].append(p)
+    regions = {r.id: r for r in ctx.ir.regions}
+    out: list[Issue] = []
+    for rid, parts in by_region.items():
+        chips = sorted({p.ref for p in parts if is_chip(p)})
+        if len(chips) <= 1:
+            continue
+        r = regions.get(rid)
+        page = r.page if r else parts[0].page
+        label = (r.label or rid) if r else rid
+        out.append(Issue(
+            rule="L1.REGION_MULTI_CHIP",
+            severity="warning",
+            page=page,
+            message=(f"一级分区 {label!r} 内有 {len(chips)} 个主芯片（{'、'.join(chips[:8])}）——"
+                     "布局只把其中一个当 anchor，其余会像外围器件；建议一区一主芯片"),
+            fix="拆成多个一级分区，或在一级分区内用 layout_groups 划二级分区各放一颗芯片",
+            subject={"kind": "region", "region": rid, "label": label, "chips": chips},
+            evidence={"chips": chips},
+        ))
+    return out
+
+
 def run_l1(ir: SchematicIR, netlist: Netlist, bom_mode: str = "hand") -> list[Issue]:
     ctx = _build_ctx(ir, netlist)
     issues: list[Issue] = []
+    issues += _check_region_chip_count(ctx)
     issues += _check_decoupling(ctx)
     issues += _check_i2c_pullup(ctx)
     issues += _check_reset_boot(ctx)

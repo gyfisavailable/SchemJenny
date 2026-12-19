@@ -1,0 +1,44 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "BME280",
+  "aliases": ["BME280-LGA", "BMP280"],
+  "manufacturer": "Bosch Sensortec",
+  "category": "sensor",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/09_Sensor_传感器与检测/BME280_Bosch.pdf（BST-BME280-DS002）", "4.2 Interface selection：CSB 接 VDDIO 则启用 I2C；CSB 拉低为 SPI", "6.x Absolute maximum ratings 注：VDDIO 断电时禁止任何接口脚保持高电平", "Typical circuit：VDD/VDDIO 各 100nF"],
+  "pins": {
+    "CSB": {"function": "chip_select", "active": "low", "note": "接 VDDIO = I2C 模式；拉低 = SPI 模式"},
+    "SDO": {"function": "address", "note": "I2C 地址 LSB（接 GND=0x76，接 VDDIO=0x77）"},
+    "SDI": {"function": "i2c_sda"},
+    "SCK": {"function": "i2c_scl"},
+    "VDD": {"function": "power", "note": "1.71~3.6V"},
+    "VDDIO": {"function": "power", "note": "1.2~3.6V"},
+    "GND": {"function": "ground"}
+  },
+  "requirements": [
+    {
+      "kind": "control_level",
+      "pin": "CSB",
+      "expect": "high",
+      "confidence": "medium",
+      "why": "手册：CSB 接 VDDIO 才启用 I2C；拉低会切到 SPI，I2C 读不到器件；SPI 模式由 MCU 驱动 CSB 亦合法，故仅在 I2C 设计下成立"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VDD",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "VDD 就近 0.1uF；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VDDIO",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "VDDIO 就近 0.1uF；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "CH340",
+  "aliases": ["CH340G", "CH340C", "CH340N", "CH340K", "CH340E", "CH340B", "CH340T"],
+  "manufacturer": "WCH 沁恒",
+  "category": "usb_uart",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/07_USBUART_USB转串口/CH340_WCH_数据手册.pdf（手册一，中文）", "6.1 引脚说明：VCC 需外接 0.1uF 退耦电容", "6.1 引脚说明 / 6.2 电气参数：V3 在 5V 供电时需 0.1uF 到地；3.3V 供电时 V3 与 VCC 短接", "7.1 应用：USB 转 9 线串口/转 TTL 电路"],
+  "pins": {
+    "VCC": {"function": "power", "note": "3.3V 或 5V 输入，需外接 0.1uF 退耦"},
+    "V3": {"function": "power", "note": "5V 供电时接 0.1uF 到地；3.3V 供电时与 VCC 短接。两种接法必须二选一，悬空会异常"},
+    "GND": {"function": "ground"},
+    "TXD": {"function": "uart_tx"},
+    "RXD": {"function": "uart_rx"},
+    "UD+": {"function": "usb_dp"},
+    "UD-": {"function": "usb_dm"},
+    "XI": {"function": "clock_in", "note": "外接 12MHz 晶体（CH340C/N/K/E/B 内置晶振，无需）"},
+    "XO": {"function": "clock_out"},
+    "RTS": {"function": "uart_rts"},
+    "CTS": {"function": "uart_cts"},
+    "DTR": {"function": "uart_dtr"},
+    "DCD": {"function": "uart_dcd"},
+    "RI": {"function": "uart_ri"},
+    "DSR": {"function": "uart_dsr"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "VCC",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册：VCC 必须外接 0.1uF 电源退耦电容；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "V3",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "low",
+      "why": "5V 供电时手册要求 V3 外接 0.1uF；3.3V 供电时 V3 应与 VCC 短接（此时本条会误报，需人工确认供电方式）"
+    }
+  ]
+}

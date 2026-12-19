@@ -113,6 +113,8 @@ def _module_bbox(parts: list[Part]) -> tuple[float, float, float, float]:
 
 
 def build_semantic(project: Project, page: str, partition: str = "") -> SemanticResult:
+    # 多板工程：单页分析只在它所属的板内算网表，避免跨板同名网/位号合并
+    project = project.for_page(page) if hasattr(project, "for_page") else project
     ir = build_ir(project)
     nl = solve(ir)
     # 直连导线不写网名，solve 会放进 unnamed；语义分析也要看到这些连通分量

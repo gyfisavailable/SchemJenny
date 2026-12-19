@@ -1,0 +1,28 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "OPA333",
+  "aliases": ["OPA2333", "OPA333AIDBVR", "OPA333AIDCKR", "OPA2333AIDR"],
+  "manufacturer": "Texas Instruments",
+  "category": "opamp",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/01_OpAmp_运放/OPA333_TI.pdf（SBOS351E）", "Pin Functions, p.4：SOT23-5 为 OUT/V-/IN+/IN-/V+；SOIC-8 的 1、5、8 脚为 NC，可悬空", "Layout Guidelines：0.1uF 旁路电容"],
+  "pins": {
+    "OUT": {"function": "output", "note": "SOT23-5 第 1 脚"},
+    "IN+": {"function": "input_pos"},
+    "IN-": {"function": "input_neg"},
+    "V+": {"function": "power", "note": "1.8~5.5V"},
+    "V-": {"function": "ground"},
+    "NC": {"function": "no_connect", "note": "SOIC-8 封装才有；手册明确允许悬空"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "V+",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册：0.1uF 旁路电容紧靠电源脚；不接会在高阻传感器前级引入误差；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}

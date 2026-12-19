@@ -1,0 +1,30 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "MC34063A",
+  "aliases": ["MC33063A", "NCV33063A", "SC33063A", "MC34063ADR"],
+  "manufacturer": "onsemi",
+  "category": "dcdc",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/04_DCDC_开关电源/MC34063A_onsemi.pdf", "Pin Description：1=Switch Collector, 2=Switch Emitter, 3=Timing Capacitor, 4=GND, 5=Comparator Inverting Input, 6=VCC, 7=Ipk Sense, 8=Driver Collector"],
+  "pins": {
+    "SWC": {"function": "switch_collector", "note": "1 脚"},
+    "SWE": {"function": "switch_emitter", "note": "2 脚"},
+    "TCAP": {"function": "timing", "note": "3 脚，接定时电容 CT"},
+    "GND": {"function": "ground", "note": "4 脚"},
+    "CMPIN": {"function": "feedback", "note": "5 脚，1.25V 基准比较输入"},
+    "VCC": {"function": "power", "note": "6 脚，3~40V"},
+    "IPK": {"function": "current_sense", "note": "7 脚，限流检测"},
+    "DRC": {"function": "driver_collector", "note": "8 脚"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "VCC",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "开关电源工作在大电流脉冲下，VCC 必须就近旁路；手册典型应用给出输入去耦；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}

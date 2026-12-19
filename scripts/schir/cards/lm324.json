@@ -1,0 +1,36 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "LM324",
+  "aliases": ["LM324B", "LM324A", "LM2902", "LM2902B", "LM224", "LM124"],
+  "manufacturer": "Texas Instruments",
+  "category": "opamp",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/01_OpAmp_运放/LM324_TI.pdf（SLOS066AE）", "Pin Functions, Table 5-1, p.4：14 脚封装无 NC 脚", "Layout Guidelines：0.1uF 旁路电容"],
+  "pins": {
+    "1IN-": {"function": "input_neg"},
+    "1IN+": {"function": "input_pos"},
+    "1OUT": {"function": "output"},
+    "2IN-": {"function": "input_neg"},
+    "2IN+": {"function": "input_pos"},
+    "2OUT": {"function": "output"},
+    "3IN-": {"function": "input_neg"},
+    "3IN+": {"function": "input_pos"},
+    "3OUT": {"function": "output"},
+    "4IN-": {"function": "input_neg"},
+    "4IN+": {"function": "input_pos"},
+    "4OUT": {"function": "output"},
+    "V+": {"function": "power", "note": "14 脚封装为 4 脚 VCC+"},
+    "V-": {"function": "ground", "note": "11 脚 GND/VCC-"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "V+",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册：VCC+ 对地 0.1uF 陶瓷旁路；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}

@@ -1,0 +1,44 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "ADXL345",
+  "aliases": ["ADXL345BCCZ", "ADXL345TCCZ"],
+  "manufacturer": "Analog Devices",
+  "category": "sensor",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/09_Sensor_传感器与检测/ADXL345_ADI.pdf", "Serial Communications：I2C 模式下 CS 必须接 VDD I/O；CS 悬空可能无法通信", "Applications：VS 与 VDD I/O 各需 0.1uF（VS 另有 10uF 更佳）"],
+  "pins": {
+    "CS": {"function": "chip_select", "active": "low", "note": "I2C 模式必须接高（VDD I/O）；拉低/悬空进入 SPI 模式"},
+    "SDO": {"function": "address", "note": "I2C 地址选择位（ALT ADDRESS）"},
+    "SDA": {"function": "i2c_sda"},
+    "SCL": {"function": "i2c_scl"},
+    "VS": {"function": "power", "note": "2.0~3.6V"},
+    "VDD_I/O": {"function": "power", "note": "1.7~VS+0.3V"},
+    "GND": {"function": "ground"}
+  },
+  "requirements": [
+    {
+      "kind": "control_level",
+      "pin": "CS",
+      "expect": "high",
+      "confidence": "medium",
+      "why": "手册：I2C 模式要求 CS 接 VDD I/O。悬空或拉低会切到 SPI 模式，I2C 通信失败；SPI 模式由 MCU 驱动 CS 亦合法，故仅在 I2C 设计下成立"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VS",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "VS 就近 0.1uF，建议再并 10uF；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VDD_I/O",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "VDD I/O 就近 0.1uF；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}

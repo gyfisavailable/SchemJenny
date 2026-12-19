@@ -1,0 +1,31 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "TLV9062",
+  "aliases": ["TLV9061", "TLV9064", "TLV9062IDR", "TLV9062IDGKR", "TLV9062S"],
+  "manufacturer": "Texas Instruments",
+  "category": "opamp",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/01_OpAmp_运放/TLV9062_TI.pdf（SBOS839N）", "Pin Functions, Table 5-1 / 5-2, p.5：非 S 版本无 SHDN；S 版本 SHDN 低=关断、高=使能", "Layout：0.1uF 旁路"],
+  "pins": {
+    "OUT1": {"function": "output"},
+    "IN1-": {"function": "input_neg"},
+    "IN1+": {"function": "input_pos"},
+    "OUT2": {"function": "output"},
+    "IN2-": {"function": "input_neg"},
+    "IN2+": {"function": "input_pos"},
+    "V+": {"function": "power", "note": "1.8~5.5V"},
+    "V-": {"function": "ground"},
+    "SHDN": {"function": "shutdown", "note": "仅 TLV906xS 有该脚：低=关断、高=使能；选 S 版本时该脚不可悬空"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "V+",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册 Layout：电源脚就近接 0.1uF 陶瓷电容；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}

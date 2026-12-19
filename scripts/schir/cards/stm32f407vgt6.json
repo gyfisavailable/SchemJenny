@@ -1,0 +1,69 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "STM32F407VGT6",
+  "aliases": ["STM32F407VET6", "STM32F407ZGT6", "STM32F405RGT6"],
+  "manufacturer": "STMicroelectronics",
+  "category": "mcu",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/06_MCU_单片机/STM32F407VG_ST.pdf", "Section 6.3.2 / Table 16. VCAP_1/VCAP_2 external capacitor：内核调压器需外接 2×2.2uF", "Section 5.1.2 PDR_ON：带 PDR_ON 的封装需将 PDR_ON 拉高才启用内部 POR/PDR", "Table 14 NRST：低有效复位；Boot modes：BOOT0=0 从主 Flash 启动"],
+  "pins": {
+    "VCAP_1": {"function": "core_regulator", "note": "内核 1.2V 调压器外接电容端"},
+    "VCAP_2": {"function": "core_regulator", "note": "同上，两脚各接 2.2uF 到地"},
+    "PDR_ON": {"function": "config", "active": "high", "note": "拉高启用内部上电/掉电复位"},
+    "NRST": {"function": "reset", "active": "low"},
+    "BOOT0": {"function": "boot", "active": "high"},
+    "VBAT": {"function": "power", "note": "不用备份域时接 VDD"},
+    "VDD": {"function": "power"},
+    "VSS": {"function": "ground"},
+    "VDDA": {"function": "power"},
+    "VSSA": {"function": "ground"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "VCAP_1",
+      "min": "2.2uF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册 6.3.2 / Table 16：默认需外接 2.2uF（ESR<2Ω）到地，否则内核调压器不稳定；若设计改为旁路内部调压器，则两只 2.2uF 应换成 100nF，故不作 error"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VCAP_2",
+      "min": "2.2uF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册 6.3.2 / Table 16：VCAP_2 与 VCAP_1 同样默认接 2.2uF 到地；旁路内部调压器时改 100nF，故不作 error"
+    },
+    {
+      "kind": "control_level",
+      "pin": "PDR_ON",
+      "expect": "high",
+      "confidence": "medium",
+      "why": "手册：带 PDR_ON 的封装必须把它保持为高才启用内部上电复位；拉低会关闭 POR/PDR，上电时序不可控；若设计使用外部复位监控器而故意拉低 PDR_ON 属合法取舍，故不作 error"
+    },
+    {
+      "kind": "control_level",
+      "pin": "NRST",
+      "expect": "high",
+      "confidence": "high",
+      "why": "NRST 低有效复位"
+    },
+    {
+      "kind": "pull",
+      "pin": "BOOT0",
+      "direction": "down",
+      "confidence": "high",
+      "why": "BOOT0=0 才从主 Flash 启动"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VDDA",
+      "min": "10nF",
+      "to": "GND",
+      "confidence": "high",
+      "why": "模拟电源独立去耦（10nF+1uF）"
+    }
+  ]
+}

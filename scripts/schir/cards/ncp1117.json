@@ -1,0 +1,34 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "NCP1117",
+  "aliases": ["NCP1117-3.3", "NCP1117-5.0", "NCP1117-ADJ", "NCV1117"],
+  "manufacturer": "onsemi",
+  "category": "ldo",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/03_LDO_线性稳压/NCP1117_onsemi.pdf", "Stability 图（Region of Stability, Cout=10uF 曲线）", "Electrical Characteristics 表注：Cin/Cout 取 10uF"],
+  "pins": {
+    "VIN": {"function": "power_in"},
+    "VOUT": {"function": "power_out"},
+    "GND": {"function": "ground", "note": "可调版本为 ADJ"},
+    "ADJ": {"function": "feedback", "note": "仅可调版本"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "VOUT",
+      "min": "10uF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册稳定性曲线以 Cout=10uF 为基准，低于此值进入不稳定区（尤其轻载）"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VIN",
+      "min": "10uF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册电气参数以 Cin=10uF 测试；输入距离电源较远时需就近旁路"
+    }
+  ]
+}

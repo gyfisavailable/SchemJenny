@@ -1,0 +1,30 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "LM358",
+  "aliases": ["LM358B", "LM358A", "LM2904", "LM2904B", "LM258", "LM158"],
+  "manufacturer": "Texas Instruments",
+  "category": "opamp",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/01_OpAmp_运放/LM358_TI.pdf（SLOS068AB）", "Pin Functions, Table 4-1, p.3：8 脚封装无 NC 脚（NC 仅存在于 20 脚 LCCC）", "Layout Guidelines, Section 8.4：每路电源脚对地 0.1uF 低 ESR 陶瓷电容"],
+  "pins": {
+    "IN1-": {"function": "input_neg"},
+    "IN1+": {"function": "input_pos"},
+    "IN2-": {"function": "input_neg"},
+    "IN2+": {"function": "input_pos"},
+    "OUT1": {"function": "output"},
+    "OUT2": {"function": "output"},
+    "V+": {"function": "power", "note": "正电源，3~36V（单电源）"},
+    "V-": {"function": "ground", "note": "单电源时接 GND，双电源时接负电源"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "V+",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册 Layout 章节：每路电源脚对地接 0.1uF 低 ESR 陶瓷电容，并尽量靠近器件；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}

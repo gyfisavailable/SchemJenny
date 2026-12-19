@@ -1,0 +1,36 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "INA333",
+  "aliases": ["INA333AIDGKR", "INA333AIDRGT"],
+  "manufacturer": "Texas Instruments",
+  "category": "instrumentation_amp",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/01_OpAmp_运放/INA333_TI.pdf（SBOS445C）", "Pin Functions, p.3：REF=5 脚“必须由低阻源驱动或接地”；RG=1/8 脚，增益 G=1+100k/RG", "Layout：0.1uF 跨接电源脚"],
+  "pins": {
+    "RG": {"function": "gain_set", "note": "1、8 两脚之间接增益电阻；G=1 时两脚开路"},
+    "VIN+": {"function": "input_pos"},
+    "VIN-": {"function": "input_neg"},
+    "V+": {"function": "power", "note": "1.8~5.5V"},
+    "V-": {"function": "ground"},
+    "REF": {"function": "reference", "note": "输出基准端，必须低阻驱动或接 GND，不可悬空"},
+    "VOUT": {"function": "output"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "V+",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册 Layout：在电源脚之间就近放 0.1uF 旁路电容；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    },
+    {
+      "kind": "control_level",
+      "pin": "REF",
+      "expect": "low",
+      "confidence": "low",
+      "why": "手册要求 REF 必须由低阻源驱动或接地；此处把“接 GND”作为最常见合法解法来检查，若设计用基准/分压驱动 REF，该条可能误报，需人工判断"
+    }
+  ]
+}

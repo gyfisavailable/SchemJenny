@@ -1,0 +1,37 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "SN65HVD230",
+  "aliases": ["SN65HVD231", "SN65HVD232", "SN65HVD230DR", "SN65HVD230QDR"],
+  "manufacturer": "Texas Instruments",
+  "category": "can_transceiver",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/08_Interface_接口与电平转换/SN65HVD230_CAN_TI.pdf（SLOS346O）", "Feature Description：RS 脚（8 脚）接 GND 为高速模式，接电阻为斜率控制，接高为低功耗模式", "Application：CANH/CANL 之间需 120Ω 终端"],
+  "pins": {
+    "D": {"function": "tx_in"},
+    "R": {"function": "rx_out"},
+    "Vref": {"function": "reference_out", "note": "VCC/2 参考输出，不用时悬空"},
+    "Rs": {"function": "mode_select", "note": "接 GND = 高速；接电阻 = 斜率控制；接高 = 待机"},
+    "CANH": {"function": "bus_pos"},
+    "CANL": {"function": "bus_neg"},
+    "VCC": {"function": "power", "note": "3.3V"},
+    "GND": {"function": "ground"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "VCC",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "VCC 就近 0.1uF 去耦；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    },
+    {
+      "kind": "control_level",
+      "pin": "Rs",
+      "expect": "low",
+      "confidence": "medium",
+      "why": "RS 接 GND 为高速模式（最常用）；接电阻为斜率控制、接高电平进入待机，悬空状态未定义。用斜率控制时本条会提示，需人工确认"
+    }
+  ]
+}

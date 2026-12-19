@@ -1,0 +1,26 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "LM2596",
+  "aliases": ["LM2596S-5", "LM2596S-ADJ", "LM2596T-5", "LM2596S-3.3"],
+  "manufacturer": "Texas Instruments",
+  "category": "dcdc",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/04_DCDC_开关电源/LM2596_TI.pdf（SNVS124G）", "Pin Functions, p.5：ON/OFF 为高电平关断；“若不需要关断功能，可把 ON/OFF 接 GND 或悬空”", "Pin Functions：FEEDBACK 1.23V 基准"],
+  "pins": {
+    "VIN": {"function": "power_in"},
+    "OUTPUT": {"function": "switch_node", "note": "内部开关输出，接电感"},
+    "GND": {"function": "ground"},
+    "FEEDBACK": {"function": "feedback", "note": "1.23V 基准，可调版接分压"},
+    "ON/OFF": {"function": "shutdown", "active": "high", "note": "高电平关断；不需要关断功能时接 GND（手册也允许悬空）"}
+  },
+  "requirements": [
+    {
+      "kind": "control_level",
+      "pin": "ON/OFF",
+      "expect": "low",
+      "confidence": "low",
+      "why": "手册：ON/OFF 为高有效关断，正常工作需接 GND（手册也允许悬空，因此悬空设计会被本条提示但不应判错，仅作提醒）"
+    }
+  ]
+}

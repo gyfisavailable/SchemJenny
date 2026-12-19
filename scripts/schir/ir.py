@@ -299,34 +299,36 @@ def _build_part_pin_index(blocks: Iterable[logdoc.DocBlock]) -> dict[str, list[_
                 continue
             attrs_by_parent.setdefault(parent, {})[val.get("key", "")] = val.get("value")
 
+        # 一个符号文档里可以有**多个 PART**（多单元器件 U1A/U1B 就是这样，
+        # 我们自己派生的"符号变体"也利用了这一点）。所以引脚必须**按 partId 分组**，
+        # 不能整块一把抓——否则器件会拿到所有 PART 的引脚（实测 14 脚变 28 脚）。
         pins: list[_PinDef] = []
-        part_ids: set[str] = set()
+        pins_by_part: dict[str, list[_PinDef]] = {}
         for (typ, ident), val in state.items():
             if typ != "PIN" or not isinstance(val, dict):
                 continue
+            attrs = attrs_by_parent.get(ident, {})
+            pindef = _PinDef(
+                local_id=ident or "",
+                x=float(val.get("x") or 0),
+                y=float(val.get("y") or 0),
+                number=str(attrs.get("Pin Number", "")),
+                name=str(attrs.get("Pin Name", "")),
+                pin_type=attrs.get("Pin Type"),
+            )
+            pins.append(pindef)
             part_id = val.get("partId")
             if part_id:
-                part_ids.add(part_id)
-            attrs = attrs_by_parent.get(ident, {})
-            pins.append(
-                _PinDef(
-                    local_id=ident or "",
-                    x=float(val.get("x") or 0),
-                    y=float(val.get("y") or 0),
-                    number=str(attrs.get("Pin Number", "")),
-                    name=str(attrs.get("Pin Name", "")),
-                    pin_type=attrs.get("Pin Type"),
-                )
-            )
+                pins_by_part.setdefault(str(part_id), []).append(pindef)
 
         if not pins:
             continue
-        # 主索引：符号文档 uuid
-        if block.uuid:
+        # 主索引：符号文档 uuid（**只在单 PART 时**可用，多 PART 时语义不明确）
+        if block.uuid and len(pins_by_part) <= 1:
             index[block.uuid] = pins
-        # 兜底索引：partId（只在 uuid 缺失时写入，避免覆盖真正的符号定义）
-        for pid in part_ids:
-            index.setdefault(pid, pins)
+        # 按 partId 索引：每个 PART 只给**自己的**引脚
+        for pid, plist in pins_by_part.items():
+            index.setdefault(pid, plist)
     return index
 
 

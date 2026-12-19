@@ -1,0 +1,62 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "RP2040",
+  "aliases": ["RP2040-Zero", "SC0915"],
+  "manufacturer": "Raspberry Pi",
+  "category": "mcu",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/06_MCU_单片机/RP2040_RaspberryPi.pdf", "Section 2.9 / Power Supplies：IOVDD、DVDD、USB_VDD、ADC_AVDD 各需 100nF 就近去耦", "VREG_VIN 需 1uF 到地（芯片内部 LDO 输入）", "DVDD 由 VREG_VOUT 供电（片外连接）"],
+  "pins": {
+    "IOVDD": {"function": "power", "note": "3.3V IO 电源，多脚"},
+    "DVDD": {"function": "power", "note": "1.1V 内核电源，接 VREG_VOUT"},
+    "VREG_VIN": {"function": "power_in", "note": "内部 LDO 输入，接 3.3V"},
+    "VREG_VOUT": {"function": "power_out", "note": "1.1V 输出，供 DVDD"},
+    "USB_VDD": {"function": "power", "note": "USB PHY 电源"},
+    "ADC_AVDD": {"function": "power", "note": "ADC 模拟电源"},
+    "GND": {"function": "ground"},
+    "QSPI_SS": {"function": "boot", "note": "接外部 Flash 片选；悬空无法启动"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "IOVDD",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册：每个 IOVDD 脚就近 100nF；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "DVDD",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册：每个 DVDD 脚就近 100nF；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VREG_VIN",
+      "min": "1uF",
+      "to": "GND",
+      "confidence": "high",
+      "why": "手册：VREG_VIN 需 1uF 到地，否则内部 LDO 不稳"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "USB_VDD",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册：USB_VDD 需 100nF 就近去耦；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "ADC_AVDD",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册：ADC_AVDD 需 100nF 就近去耦；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}

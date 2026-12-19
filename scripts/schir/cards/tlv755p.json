@@ -1,0 +1,48 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "TLV755P",
+  "aliases": ["TLV75533P", "TLV75518P", "TLV75512P", "TLV755PDRV"],
+  "manufacturer": "Texas Instruments",
+  "category": "ldo",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/03_LDO_线性稳压/TLV755P_TI.pdf（SBVS320D）", "Pin Functions, p.3：IN/OUT 均要求 ≥1uF；NC 为 no internal connection", "Description：stable with 1uF ceramic output capacitor"],
+  "pins": {
+    "IN": {"function": "power_in", "note": "需 ≥1uF 对地电容"},
+    "OUT": {"function": "power_out", "note": "需 ≥1uF 对地电容"},
+    "GND": {"function": "ground"},
+    "EN": {"function": "enable", "active": "high", "note": "低于 VLO 即关断"},
+    "NC": {"function": "no_connect"}
+  },
+  "requirements": [
+    {
+      "kind": "control_level",
+      "pin": "EN",
+      "expect": "high",
+      "confidence": "high",
+      "why": "手册：EN 低于 VLO 关断器件，正常供电必须给高电平"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "OUT",
+      "min": "1uF",
+      "to": "GND",
+      "confidence": "high",
+      "why": "手册：1uF 及以上陶瓷电容保证稳定"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "IN",
+      "min": "1uF",
+      "to": "GND",
+      "confidence": "high",
+      "why": "手册：IN 端同样要求 ≥1uF 对地电容"
+    },
+    {
+      "kind": "no_connect",
+      "pin": "NC",
+      "confidence": "medium",
+      "why": "NC 为 no internal connection，按手册应悬空"
+    }
+  ]
+}

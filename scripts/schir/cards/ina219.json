@@ -1,0 +1,37 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "INA219",
+  "aliases": ["INA219AIDCNR", "INA219BIDCNR", "INA226"],
+  "manufacturer": "Texas Instruments",
+  "category": "sensor",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/09_Sensor_传感器与检测/INA219_TI.pdf（SBOS448G）", "Pin Functions：A0/A1 为地址选择，须接 GND 或 VS（不可悬空）", "Pin Functions：IN+ / IN- 为分流电阻两端；VS 需 0.1uF"],
+  "pins": {
+    "IN+": {"function": "current_sense_pos"},
+    "IN-": {"function": "current_sense_neg"},
+    "VS": {"function": "power", "note": "3.0~5.5V"},
+    "GND": {"function": "ground"},
+    "SDA": {"function": "i2c_sda"},
+    "SCL": {"function": "i2c_scl"},
+    "A0": {"function": "address", "note": "接 GND 或 VS，不可悬空"},
+    "A1": {"function": "address", "note": "接 GND 或 VS，不可悬空"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "VS",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "VS 就近 0.1uF 去耦（电流检测对电源噪声敏感）；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    },
+    {
+      "kind": "pull",
+      "pin": "SDA",
+      "direction": "up",
+      "confidence": "medium",
+      "why": "I2C 数据线为开漏，需要上拉（典型 4.7k 到 3.3V）"
+    }
+  ]
+}

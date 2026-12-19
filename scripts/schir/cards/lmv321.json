@@ -1,0 +1,27 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "LMV321",
+  "aliases": ["LMV358", "LMV324", "LMV321IDBVR", "LMV321IDCKR"],
+  "manufacturer": "Texas Instruments",
+  "category": "opamp",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/01_OpAmp_运放/LMV321_TI.pdf（SLOS263Y）", "Pin Functions, p.4：SOT23-5 单运放为 IN+/V-/IN-/OUT/VCC+", "Layout：0.1uF 旁路"],
+  "pins": {
+    "OUT": {"function": "output", "note": "SOT23-5 第 4 脚"},
+    "IN+": {"function": "input_pos"},
+    "IN-": {"function": "input_neg"},
+    "VCC+": {"function": "power", "note": "2.7~5.5V"},
+    "V-": {"function": "ground"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "VCC+",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册：电源脚就近 0.1uF 陶瓷旁路；该器件为低压 RRIO，电源噪声直接影响失调；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}

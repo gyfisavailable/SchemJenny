@@ -108,6 +108,10 @@ def main() -> int:
                     help="只列出功能分区（RECT 方框）及其中的器件")
     ap.add_argument("--check-cards", action="store_true",
                     help="只校验知识卡本身（结构/条款/残留 TBD），不读工程")
+    ap.add_argument("--board", help="只检查某块板（板标题或 uuid；多板工程用）")
+    ap.add_argument("--waivers", help="『设计意图』豁免 JSON：命中的悬空引脚 error 降级为 warning")
+    ap.add_argument("--waiver-draft", dest="waiver_draft", metavar="OUT",
+                    help="导出可 AI 审查的 error 候选（悬空引脚等）为 waivers 草稿 JSON")
     args = ap.parse_args()
 
     if args.check_cards:
@@ -118,6 +122,12 @@ def main() -> int:
         return 2
 
     project = Project.open(args.project)
+    if args.board:
+        try:
+            project = project.restrict(board=args.board)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
     ir = build_ir(project)
     netlist = solve(ir)
     issues = run_l0(ir, netlist)
@@ -138,6 +148,19 @@ def main() -> int:
                         and (i.subject.get("ref"), i.subject.get("pin")) in covered)
             ]
         issues = issues + l2_issues
+    if args.waiver_draft:
+        from schir.waivers import draft_waivers
+        _draft = draft_waivers(issues)
+        write_json(args.waiver_draft, _draft)
+        print(f"AI 审查草稿：{os.path.abspath(args.waiver_draft)}"
+              f"（{_draft['count']} 组 / {len(_draft['candidates'])} 条候选）")
+        print("  → AI 逐条填 reason / confidence 后，用 --waivers 应用降级")
+    if args.waivers:
+        from schir.waivers import apply_waivers, load_waivers
+        _waivers = load_waivers(args.waivers)
+        issues, _applied = apply_waivers(issues, _waivers)
+        if _applied:
+            print(f"已按豁免降级 {len(_applied)} 条（AI 判定设计悬空：error→warning）")
     s = summarize(issues)
 
     # ---- 只列功能分区 ----

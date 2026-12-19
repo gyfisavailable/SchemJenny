@@ -1,0 +1,48 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "TUSB3410",
+  "aliases": ["TUSB3410I", "TUSB3410VF"],
+  "manufacturer": "Texas Instruments",
+  "category": "usb_uart",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/07_USBUART_USB转串口/TUSB3410_TI.pdf（SLLS519J）", "Terminal Functions, p.中：TEST0/TEST1 “must be tied to VCC through a 10-kΩ resistor”", "Terminal Functions：VCC 3.3V；X1/X2 接 12MHz 晶振；需外挂 I2C EEPROM"],
+  "pins": {
+    "VCC": {"function": "power", "note": "3.3V，3、25 脚"},
+    "GND": {"function": "ground"},
+    "TEST0": {"function": "test", "active": "high", "note": "必须经 10k 接 VCC"},
+    "TEST1": {"function": "test", "active": "high", "note": "必须经 10k 接 VCC"},
+    "X1/CLKI": {"function": "clock_in", "note": "12MHz 晶振或外部时钟"},
+    "X2": {"function": "clock_out"},
+    "SDA": {"function": "i2c_sda", "note": "接 EEPROM（固件从 EEPROM 载入）"},
+    "SCL": {"function": "i2c_scl"},
+    "D+": {"function": "usb_dp"},
+    "D-": {"function": "usb_dm"},
+    "TXD": {"function": "uart_tx"},
+    "RXD": {"function": "uart_rx"}
+  },
+  "requirements": [
+    {
+      "kind": "pull",
+      "pin": "TEST0",
+      "direction": "up",
+      "confidence": "high",
+      "why": "手册：TEST0 必须通过 10k 电阻接 VCC；悬空或拉低会进入工厂测试模式"
+    },
+    {
+      "kind": "pull",
+      "pin": "TEST1",
+      "direction": "up",
+      "confidence": "high",
+      "why": "手册：TEST1 同样必须通过 10k 接 VCC"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VCC",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "3.3V 电源就近 0.1uF 去耦"
+    }
+  ]
+}

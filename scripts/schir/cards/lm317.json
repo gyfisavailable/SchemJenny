@@ -1,0 +1,25 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "LM317",
+  "aliases": ["LM317L", "LM317M", "LM317T", "LM317DCYR"],
+  "manufacturer": "Texas Instruments",
+  "category": "ldo",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/03_LDO_线性稳压/LM317_TI.pdf（SLVS044Z）", "Description, p.1：“Add an optional output capacitor to improve transient response” —— 输出电容是可选改进项", "Pin Functions：ADJ / OUTPUT / INPUT"],
+  "pins": {
+    "INPUT": {"function": "power_in", "note": "3 脚"},
+    "OUTPUT": {"function": "power_out", "note": "2 脚"},
+    "ADJ": {"function": "feedback", "note": "1 脚，接分压电阻；对地并 10uF 可提升 PSRR"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "INPUT",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "low",
+      "why": "手册：稳压器离电源滤波较远（>6 英寸）时才需要输入旁路电容；此处作为提示，近端供电且已有滤波时可省，属设计取舍"
+    }
+  ]
+}

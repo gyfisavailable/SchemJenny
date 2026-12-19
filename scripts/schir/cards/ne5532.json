@@ -1,0 +1,38 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "NE5532",
+  "aliases": ["NE5532A", "SA5532", "SA5532A", "NE5532P", "NE5532DR"],
+  "manufacturer": "Texas Instruments",
+  "category": "opamp",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/01_OpAmp_运放/NE5532_TI.pdf（SLOS075K）", "Pin Configuration, p.4：DIP-8 为 1OUT/1IN-/1IN+/VCC-/2IN+/2IN-/2OUT/VCC+", "Layout Guidelines, p.中：每路电源脚接 0.1uF 低 ESR 陶瓷电容"],
+  "pins": {
+    "1OUT": {"function": "output"},
+    "1IN-": {"function": "input_neg"},
+    "1IN+": {"function": "input_pos"},
+    "2OUT": {"function": "output"},
+    "2IN-": {"function": "input_neg"},
+    "2IN+": {"function": "input_pos"},
+    "VCC+": {"function": "power"},
+    "VCC-": {"function": "ground", "note": "单电源接 GND，双电源接负压"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "VCC+",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册：低 ESR 0.1uF 陶瓷电容接在电源脚与地之间，尽量靠近器件；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VCC-",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "双电源供电时负电源脚同样需要 0.1uF 旁路到地"
+    }
+  ]
+}

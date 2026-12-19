@@ -203,6 +203,15 @@ def plan_edits(project: Project, spec: dict[str, Any]) -> EditPlan:
                 plan.expected_region_ids.append(region.id)
                 plan.expected_region_labels.append(region.label)
                 plan.region = plan.region or region.label or region.id
+                # 一级分区「一区一主芯片」提示：看新框里已有的真器件
+                from .semantics import is_chip as _is_chip
+                inside = [pt for pt in ir.parts if pt.page == page_key
+                          and pt.is_real and region.contains(pt.x, pt.y)]
+                chips = sorted({pt.ref for pt in inside if _is_chip(pt)})
+                if len(chips) > 1:
+                    plan.warnings.append(
+                        f"一级分区 {region.label or region.id} 内有 {len(chips)} 个主芯片"
+                        f"（{'、'.join(chips[:8])}）；建议一区一主芯片（拆分区或用 layout_groups 划二级分区）")
             records.extend(recs)
             if region:
                 plan.operations.append(
@@ -720,6 +729,7 @@ def _plan_add_component(
         comp_payload["locked"] = False
     recs = [record_line("COMPONENT", ticket, new_comp_id, comp_payload)]
 
+    has_value_attr = False
     for (typ, ident), payload in src_ctx.state.items():
         if not isinstance(payload, dict) or payload.get("parentId") != template.primitive_id:
             continue
@@ -737,12 +747,24 @@ def _plan_add_component(
             child["value"] = new_comp_id[:8]
         elif key == "Value":
             child["value"] = value
+            has_value_attr = True
         elif key == "Name":
             old = child.get("value")
             if isinstance(old, str) and old and not old.startswith("={") and value:
                 child["value"] = value
         new_child_id = new_id(f"{region.page}:{ref}:{typ}:{ident}")
         recs.append(record_line(typ, ticket, new_child_id, child))
+    if value not in (None, "") and not has_value_attr:
+        # 模板本身没有 Value 属性记录（值原为空，如按料号取值的电阻）：补一条，
+        # 否则 add_component 给的 value 会被静默丢弃。
+        base = next((dict(p) for p in src_ctx.state.values()
+                     if isinstance(p, dict) and p.get("parentId") == template.primitive_id
+                     and p.get("key")), None)
+        if base is not None:
+            base.update({"parentId": new_comp_id, "key": "Value", "value": value,
+                         "keyVisible": False, "valueVisible": True, "x": x, "y": y})
+            recs.append(record_line("ATTR", ticket,
+                                    new_id(f"{region.page}:{ref}:ATTR:Value"), base))
     return recs, ref, None
 
 
@@ -996,7 +1018,13 @@ def _plan_delete_component(
     for (typ, ident), payload in ctx.state.items():
         if not isinstance(payload, dict) or not ident:
             continue
-        if typ == "ATTR" and payload.get("parentId") == target.primitive_id:
+        par = str(payload.get("parentId") or "")
+        # 器件自身的属性（parentId == 器件 id）以及**针脚级属性**
+        # （parentId == "<器件 id>-<针脚本地 id>"：Pin Name / Pin Number /
+        #  NO_CONNECT（未用脚的 X 标记）…）。漏掉针脚级属性，删器件后 EDA 里
+        # 会留下孤立的针脚文字 / X 标记——IR 不建模它们，体检也发现不了。
+        if typ == "ATTR" and (par == target.primitive_id
+                              or par.startswith(f"{target.primitive_id}-")):
             ticket += 1
             recs.append(delete_line(typ, ticket, ident))
     return recs, target.primitive_id, None
@@ -1054,6 +1082,18 @@ def _component_doc_uuids(ctx: PageContext, template) -> list[str]:
             meta = dev_block.state().get(("META", "META"))
             if isinstance(meta, dict):
                 footprint = str((meta.get("attributes") or {}).get("Footprint") or "")
+    if not symbol and template.part_id:
+        # 通用符号（如 CapAcitance.1 / 电阻.1）没有 Symbol 属性，靠 partId 兜底：
+        # 找源页里 PART/PIN 的 partId 与模板相同的 SYMBOL 文档——克隆到别的页
+        # 时必须把它一起导入，否则新页上的器件没有引脚定义（IR 里 pins 为空）。
+        for b in ctx.blocks:
+            if b.doc_type != "SYMBOL" or not b.uuid:
+                continue
+            st = b.state()
+            if any(isinstance(v, dict) and v.get("partId") == template.part_id
+                   for (typ, _ident), v in st.items() if typ in ("PIN", "PART")):
+                symbol = b.uuid
+                break
     return [x for x in (symbol, device, footprint) if x]
 
 
@@ -1311,6 +1351,11 @@ def apply_edits(project: Project, plan: EditPlan, cards_dir: str, bom_mode: str 
             backup = page_backup
         result.backup = backup
         after_project = Project.open(project.path)
+        # 多板工程：传入的若是按板/按页收窄的 Project（只看部分页），写后复验也必须
+        # 在同一个页面范围内做——否则别的板的既有问题会被当成“新增”触发回滚。
+        if len(after_project.pages) != len(project.pages):
+            keep = [p.key for p in project.pages]
+            after_project = after_project.restrict(pages=keep)
         after_ir = build_ir(after_project)
         after_nl = solve(after_ir)
         after_issues, _ir2, _nl2 = check_project(after_project, cards_dir, bom_mode)

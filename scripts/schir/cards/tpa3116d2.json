@@ -1,0 +1,45 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "TPA3116D2",
+  "aliases": ["TPA3118D2", "TPA3130D2", "TPA3116D2DADR"],
+  "manufacturer": "Texas Instruments",
+  "category": "audio_amp",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/11_Driver_Audio_驱动与音频/TPA3116D2_TI.pdf（SLOS708G）", "Pin Functions：SDZ “LOW = outputs Hi-Z, HIGH = outputs enabled”", "Typical Application：PVCC 需大容量旁路；GVDD 需 1uF"],
+  "pins": {
+    "SDZ": {"function": "shutdown", "active": "low", "note": "低=输出高阻（静音关断），高=正常工作"},
+    "MUTE": {"function": "mute", "note": "高=静音"},
+    "PVCC": {"function": "power", "note": "4.5~26V"},
+    "GVDD": {"function": "power_out", "note": "内部栅极驱动电源，需 1uF 到 GND"},
+    "PLIMIT": {"function": "config", "note": "功率限制设定，接分压；不用时按手册接 GVDD"},
+    "OUTPL": {"function": "speaker_out"},
+    "OUTNL": {"function": "speaker_out"},
+    "GND": {"function": "ground"}
+  },
+  "requirements": [
+    {
+      "kind": "control_level",
+      "pin": "SDZ",
+      "expect": "high",
+      "confidence": "high",
+      "why": "手册：SDZ 低电平使输出高阻（芯片关断）；被下拉或悬空时功放不出声"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "GVDD",
+      "min": "1uF",
+      "to": "GND",
+      "confidence": "high",
+      "why": "手册：GVDD 为内部稳压输出，需 1uF 到地"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "PVCC",
+      "min": "10uF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "PVCC 就近大容量旁路，音频大动态时抑制电源跌落"
+    }
+  ]
+}

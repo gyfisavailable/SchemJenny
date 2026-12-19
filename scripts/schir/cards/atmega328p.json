@@ -1,0 +1,45 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "ATmega328P",
+  "aliases": ["ATmega328P-AU", "ATmega328P-PU", "ATmega328PB", "ATmega168PA", "ATmega88PA"],
+  "manufacturer": "Microchip",
+  "category": "mcu",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/06_MCU_单片机/ATmega328P_Microchip.pdf（DS40002061B）", "Section 1.1.7 AVCC：“AVCC 必须外部连接到 VCC”，ADC 使用时需 LC/RC 滤波", "Section 1.1.8 AREF：ADC 参考脚，需就近对地电容", "RESET 脚带内部上拉，但外部 10k 上拉为推荐做法"],
+  "pins": {
+    "VCC": {"function": "power", "note": "1.8~5.5V"},
+    "GND": {"function": "ground"},
+    "AVCC": {"function": "power", "note": "ADC 与 PC3:0 的电源，必须外部接 VCC"},
+    "AREF": {"function": "reference", "note": "ADC 外部基准；不用时也应接电容"},
+    "RESET": {"function": "reset", "active": "low", "note": "低有效复位，内部有上拉"},
+    "XTAL1": {"function": "clock_in"},
+    "XTAL2": {"function": "clock_out"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "AVCC",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册 1.1.7：AVCC 必须外部接 VCC；ADC 应用还需就近 0.1uF 旁路（常配 10uH 电感隔离）；手册原文为“AVCC 应外部接 VCC，用 ADC 时经低通滤波”，0.1uF 为滤波/旁路通行取值"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VCC",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "每个 VCC 脚就近 0.1uF；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "AREF",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "low",
+      "why": "AREF 为 ADC 基准输入，就近 0.1uF 到地可抑制采样噪声（手册未强制，属通行做法）"
+    }
+  ]
+}

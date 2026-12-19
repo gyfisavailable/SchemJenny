@@ -105,8 +105,44 @@ def run_l0(ir: SchematicIR, netlist: Netlist) -> list[Issue]:
     issues += _check_orphan_parts(ir, netlist)
     issues += _check_designators(ir)
     issues += _check_dangling_wires(ir)
+    issues += _check_residues(ir)
     issues += _check_unnamed_nets(netlist)
     issues.sort(key=lambda i: (SEVERITY_ORDER.get(i.severity, 9), i.page, i.rule))
+    return issues
+
+
+def _check_residues(ir: SchematicIR) -> list[Issue]:
+    """记录层残留：删器件/删线后留下的无主子记录（IR 看不到，EDA 会显示）。
+
+    典型是针脚级 ATTR（``parentId == "<comp>-<pin>"`` 的 Pin Name / Pin Number /
+    NO_CONNECT X 标记）与 ``lineGroup`` 指向已删 WIRE 的 LINE。它们不影响网表，
+    所以 L0 原有规则查不到，只能在 I/O 层（页面 state）里查。
+    """
+    issues: list[Issue] = []
+    project = getattr(ir, "project", None)
+    if project is None:
+        return issues
+    try:
+        from ..residue import orphan_records
+    except Exception:          # pragma: no cover
+        return issues
+    for page in project.pages:
+        try:
+            recs = orphan_records(project, page.key)
+        except Exception:      # 单页解析异常不打断整个体检
+            continue
+        if not recs:
+            continue
+        issues.append(Issue(
+            rule="L0.RESIDUE",
+            severity="warning",
+            page=page.key,
+            message=(f"页内有 {len(recs)} 条无主记录（删器件/删线残留的针脚属性、"
+                     "NO_CONNECT X 标记、LINE 等；IR 看不到但 EDA 会显示）"),
+            fix="清理无主记录（schir.residue.clean_orphans）或修正删除流程",
+            subject={"kind": "residue", "page": page.key, "count": len(recs)},
+            evidence={"records": [list(r) for r in recs[:40]]},
+        ))
     return issues
 
 
@@ -365,6 +401,33 @@ def _check_orphan_parts(ir: SchematicIR, netlist: Netlist) -> list[Issue]:
 # 6) 位号
 # ---------------------------------------------------------------------------
 
+def _is_multipart_chip(parts: list[Part]) -> bool:
+    """同一位号的多个器件是否为**同一颗芯片的多个符号单元**。
+
+    判据（与 ``chipcheck`` 的一致性检查一致）：
+    * Device 或 Manufacturer Part 一致（有值且唯一）；
+    * 各单元引脚号互不重叠（同一物理引脚不应出现在两个单元里）。
+
+    ZYNQ 这类大器件会拆成 ``XC7Z010-1CLG400C.1/.2/…`` 或 ``BANK500``/``BANK501``
+    等单元、位号相同（都叫 U7）——这不算重复位号。
+    """
+    if len(parts) < 2:
+        return False
+    devices = {(p.properties or {}).get("Device") for p in parts} - {None, ""}
+    mparts = {(p.properties or {}).get("Manufacturer Part") for p in parts} - {None, ""}
+    if len(devices) > 1 or len(mparts) > 1:
+        return False
+    if not devices and not mparts:
+        return False
+    seen: set[str] = set()
+    for p in parts:
+        for pin in p.pins:
+            if pin.number in seen:
+                return False
+            seen.add(pin.number)
+    return True
+
+
 def _check_designators(ir: SchematicIR) -> list[Issue]:
     issues: list[Issue] = []
     seen: dict[str, list[Part]] = {}
@@ -391,6 +454,10 @@ def _check_designators(ir: SchematicIR) -> list[Issue]:
 
     for ref, parts in seen.items():
         if len(parts) > 1:
+            if _is_multipart_chip(parts):
+                # 同一位号的多个符号单元 = 同一颗多单元芯片（如 ZYNQ 的 6 个 bank 单元），
+                # Device/Manufacturer Part 一致且引脚号不重叠 —— 不算重复位号。
+                continue
             issues.append(
                 Issue(
                     rule="L0.DUP_DESIGNATOR",

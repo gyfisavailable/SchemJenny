@@ -1,0 +1,47 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "CP2102",
+  "aliases": ["CP2102-GM", "CP2109"],
+  "manufacturer": "Silicon Labs",
+  "category": "usb_uart",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/07_USBUART_USB转串口/CP2102_Silabs.pdf", "Typical Connection Diagram（p.中）：VDD 接 1uF + 0.1uF，REGIN 接 4.7uF", "Pin Definitions：RST 为开漏复位，外部 10k 上拉", "If 3.3V only：REGIN 与 VDD 同接 3V 网络，可不装稳压"],
+  "pins": {
+    "VDD": {"function": "power", "note": "3.0~3.6V（内部稳压输出或外部直供）"},
+    "REGIN": {"function": "power_in", "note": "5V 稳压器输入，需 4.7uF"},
+    "VBUS": {"function": "usb_vbus", "note": "接 USB VBUS 做插入检测"},
+    "GND": {"function": "ground"},
+    "RST": {"function": "reset", "active": "low", "note": "开漏输出，需外部上拉"},
+    "TXD": {"function": "uart_tx"},
+    "RXD": {"function": "uart_rx"},
+    "D+": {"function": "usb_dp"},
+    "D-": {"function": "usb_dm"},
+    "SUSPEND": {"function": "status"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "VDD",
+      "min": "1uF",
+      "to": "GND",
+      "confidence": "high",
+      "why": "手册典型连接：VDD 端 1uF 并联 0.1uF，保证内部稳压环路稳定"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "REGIN",
+      "min": "4.7uF",
+      "to": "GND",
+      "confidence": "high",
+      "why": "手册：REGIN（5V 输入）需 4.7uF 电容"
+    },
+    {
+      "kind": "pull",
+      "pin": "RST",
+      "direction": "up",
+      "confidence": "medium",
+      "why": "RST 为开漏复位脚，无上拉会一直处于复位状态（典型 10k 接 VDD）；手册未用 must 措辞，典型应用给 10k，故按 warning 处理"
+    }
+  ]
+}

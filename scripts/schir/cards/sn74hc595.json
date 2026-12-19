@@ -1,0 +1,45 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "SN74HC595",
+  "aliases": ["74HC595", "SN74HC595DR", "SN74HC595N", "SN74HC595D"],
+  "manufacturer": "Texas Instruments",
+  "category": "logic",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/08_Interface_接口与电平转换/SN74HC595_TI.pdf（SCLS041J）", "Function Table / Pin Functions：OE 为高时输出高阻；SRCLR 为低有效清零", "Pin Functions：13 脚 OE、10 脚 SRCLR"],
+  "pins": {
+    "SER": {"function": "data_in", "note": "14 脚串行数据输入"},
+    "SRCLK": {"function": "shift_clock", "note": "11 脚移位时钟"},
+    "RCLK": {"function": "latch_clock", "note": "12 脚锁存时钟"},
+    "OE": {"function": "output_enable", "active": "low", "note": "13 脚，高=输出高阻"},
+    "SRCLR": {"function": "clear", "active": "low", "note": "10 脚，低=清空移位寄存器"},
+    "QA": {"function": "output"},
+    "QH'": {"function": "cascade_out", "note": "9 脚级联输出"},
+    "VCC": {"function": "power", "note": "2~6V"},
+    "GND": {"function": "ground"}
+  },
+  "requirements": [
+    {
+      "kind": "control_level",
+      "pin": "OE",
+      "expect": "low",
+      "confidence": "high",
+      "why": "OE 高有效使输出高阻；被拉高或悬空时所有 Q 输出不驱动，数码管/继电器全灭"
+    },
+    {
+      "kind": "control_level",
+      "pin": "SRCLR",
+      "expect": "high",
+      "confidence": "high",
+      "why": "SRCLR 低有效清零；悬空或误下拉会不断清空移位寄存器，数据写不进去"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VCC",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "VCC 就近 0.1uF 去耦；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}

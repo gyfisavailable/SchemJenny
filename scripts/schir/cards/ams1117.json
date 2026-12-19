@@ -1,0 +1,33 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "AMS1117",
+  "aliases": ["AMS1117-3.3", "AMS1117-5.0", "AMS1117-ADJ", "AMS1117-1.8", "AMS1117-2.5"],
+  "manufacturer": "Advanced Monolithic Systems",
+  "category": "ldo",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/03_LDO_线性稳压/AMS1117_AMS.pdf", "Notice, p.1：“The distance between Vout pin and capacitor should not exceed 4cm”", "Typical Application：VIN/VOUT 各接 10uF"],
+  "pins": {
+    "VIN": {"function": "power_in", "note": "3 脚"},
+    "VOUT": {"function": "power_out", "note": "2 脚"},
+    "GND": {"function": "ground", "note": "1 脚，可调版本为 ADJ"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "VOUT",
+      "min": "10uF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册未给最小值，只要求 VOUT 到电容的走线不超过 4cm；10uF 是 AMS1117 保持环路稳定的通行取值（同为 1117 拓扑的 LM1117 明文要求 10uF）"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VIN",
+      "min": "10uF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册典型应用在 VIN 端接 10uF；输入长走线或经开关电源供电时不可省"
+    }
+  ]
+}

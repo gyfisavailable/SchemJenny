@@ -1,0 +1,41 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "CH343",
+  "aliases": ["CH343G", "CH343P", "CH343K"],
+  "manufacturer": "WCH 沁恒",
+  "category": "usb_uart",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/07_USBUART_USB转串口/CH343_WCH.pdf（Datasheet v1E）", "Power Supplies 章节：VDD5 为稳压器输入、V3 为 3.3V 输出兼内核电源、VIO 为 IO 电源", "Power Supplies：V3 需外接约 0.1uF；VDD5 ≤3.6V 时 VIO 接 VDD5；5V 供电时 VIO 由外部电平决定"],
+  "pins": {
+    "VDD5": {"function": "power_in", "note": "5V 输入（或 3.3V 直供）"},
+    "V3": {"function": "power_out", "note": "内部 3.3V 输出，需外接约 0.1uF"},
+    "VIO": {"function": "power", "note": "IO 电平电源，1.8~5V；VDD5≤3.6V 时接 VDD5"},
+    "GND": {"function": "ground"},
+    "UD+": {"function": "usb_dp"},
+    "UD-": {"function": "usb_dm"},
+    "TXD": {"function": "uart_tx"},
+    "RXD": {"function": "uart_rx"},
+    "RTS": {"function": "uart_rts"},
+    "CTS": {"function": "uart_cts"},
+    "TNOW": {"function": "status", "note": "发送状态输出，用于 RS485 方向切换"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "V3",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册：V3 需外接约 0.1uF 电容，缺失会导致内核/收发器供电不稳；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VDD5",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "VDD5 为稳压器输入，需就近去耦"
+    }
+  ]
+}

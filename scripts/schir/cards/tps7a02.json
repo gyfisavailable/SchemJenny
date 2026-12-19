@@ -1,0 +1,34 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "TPS7A02",
+  "aliases": ["TPS7A0233", "TPS7A0233PDBVR", "TPS7A0225", "TPS7A0218"],
+  "manufacturer": "Texas Instruments",
+  "category": "ldo",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/03_LDO_线性稳压/TPS7A02_TI.pdf（SBVS277C）", "Recommended Operating Conditions, p.5：COUT 1~22uF，有效容值 ≥0.5uF", "Pin Functions, p.4：EN 低电平或悬空都会关断，内部下拉"],
+  "pins": {
+    "IN": {"function": "power_in"},
+    "OUT": {"function": "power_out"},
+    "GND": {"function": "ground"},
+    "EN": {"function": "enable", "active": "high", "note": "高=使能；低电平或悬空都关断（内部下拉电阻）"},
+    "NC": {"function": "no_connect", "note": "手册：未内部连接，接 GND 或悬空均可"}
+  },
+  "requirements": [
+    {
+      "kind": "control_level",
+      "pin": "EN",
+      "expect": "high",
+      "confidence": "high",
+      "why": "手册：EN 拉低或悬空都会关断器件，且内部有下拉；不给高电平就永远没有输出"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "OUT",
+      "min": "1uF",
+      "to": "GND",
+      "confidence": "high",
+      "why": "手册：COUT 取 1~22uF，有效容值不低于 0.5uF，否则环路不稳定"
+    }
+  ]
+}

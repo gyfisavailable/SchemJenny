@@ -1,0 +1,43 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "TXS0108E",
+  "aliases": ["TXS0108EPWR", "TXS0108ERGYR"],
+  "manufacturer": "Texas Instruments",
+  "category": "level_shifter",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/08_Interface_接口与电平转换/TXS0108E_TI.pdf（SCES642L）", "Description：OE 为低时所有输出高阻", "Application：上电/掉电期间建议 OE 经下拉电阻接 GND，避免总线争用"],
+  "pins": {
+    "VCCA": {"function": "power", "note": "1.2~3.6V（A 侧）"},
+    "VCCB": {"function": "power", "note": "1.65~5.5V（B 侧）"},
+    "OE": {"function": "output_enable", "active": "high", "note": "10 脚；低=输出高阻"},
+    "GND": {"function": "ground"},
+    "A1": {"function": "io_a"},
+    "B1": {"function": "io_b"}
+  },
+  "requirements": [
+    {
+      "kind": "control_level",
+      "pin": "OE",
+      "expect": "high",
+      "confidence": "high",
+      "why": "OE 低时所有输出为高阻，电平转换完全失效；正常工作必须给高电平（常经电阻接 VCCA）"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VCCA",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "VCCA 就近 0.1uF 去耦；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VCCB",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "VCCB 就近 0.1uF 去耦；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}

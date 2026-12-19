@@ -163,7 +163,11 @@ def _page_frame_info(block: logdoc.DocBlock) -> tuple[str, dict[str, Any], list[
             and child.get("parentId") == ident
         ]
         keys = {str(child.get("key") or "") for _cid, child in children}
-        if not {"Title Block", "Page Size", "Symbol"} <= keys:
+        # 图框/标题栏组件：老版工程没有 "Title Block" 属性（只有 Page Size + @Page Count 等）；
+        # 新版则有 Title Block。两种都认：必须有 Page Size 与 Symbol，并且带 Title Block
+        # 或任一 @ 开头的标题栏字段（@Page Count / @Page No / @Project Name …）。
+        if not ({"Page Size", "Symbol"} <= keys
+                and ("Title Block" in keys or any(k.startswith("@") for k in keys))):
             continue
         symbol = next((str(c.get("value") or "") for _cid, c in children if c.get("key") == "Symbol"), "")
         device = next((str(c.get("value") or "") for _cid, c in children if c.get("key") == "Device"), "")
@@ -505,6 +509,11 @@ def create_page(
     if not schematic_uuid:
         raise RuntimeError("无法确定原理图 UUID，拒绝新建图页")
 
+    # 多板工程：索引清理/页数统计必须用「全工程」口径，不能只看传进来的收窄视图；
+    # 且「共 N 页」是**同原理图（同板）**的页数（本工程各板独立编号）。
+    full_before = Project.open(project.path)
+    page_count = sum(1 for p in full_before.pages if p.schematic == schematic_dir) + 1
+
     nums = []
     for fn in os.listdir(base_dir):
         if fn.lower().startswith("p") and fn.lower().endswith(".esch2"):
@@ -565,7 +574,7 @@ def create_page(
     ))
     if frame:
         lines.extend(_frame_lines(
-            frame, page_uuid, page_title, n, len(project.pages) + 1,
+            frame, page_uuid, page_title, n, page_count,
             project, schematic_dir, next_ticket,
         ))
 
@@ -581,7 +590,7 @@ def create_page(
         # 必须在写新页之后、写索引之前跑：此时 project.pages 仍是旧快照，
         # 新页还没登记，不会被误判成孤儿。
         try:
-            clean_index(project)
+            clean_index(full_before)
         except Exception:
             pass        # 清理失败不该阻塞建页，原逻辑仍会删孤儿
         with open(index_path, encoding="utf-8") as fh:
@@ -589,7 +598,7 @@ def create_page(
         profile = idx.setdefault("profile", {})
         sheets = profile.setdefault("sheets", {})
         # 删除页面不会自动清索引；建页前按实际文件清掉旧 sheet
-        actual = _actual_page_uuids(project)
+        actual = _actual_page_uuids(full_before)
         for stale in [u for u in sheets if u not in actual]:
             sheets.pop(stale, None)
         if page_uuid in sheets:
@@ -617,7 +626,8 @@ def create_page(
             fh.write("\n")
         os.replace(tmp, index_path)
         reopened = Project.open(index_path)  # 重新读取，确认索引合法
-        update_page_counts(reopened, len(project.pages) + 1)
+        same_sch = [p.key for p in reopened.pages if p.schematic == schematic_dir]
+        update_page_counts(reopened.restrict(pages=same_sch), page_count)
     except Exception:
         # 回滚索引，但**不删**刚写好的图页文件。
         # 早先这里会 os.remove(page_path)：一旦 update_page_counts 之类的事后步骤
@@ -628,7 +638,9 @@ def create_page(
         shutil.copy2(index_backup, index_path)
         raise
 
-    return PageRef(schematic=schematic_dir, page=page_title, path=page_path)
+    board_id = project.pages[0].board if project.pages else ""
+    return PageRef(schematic=schematic_dir, page=page_title, path=page_path,
+                   board=board_id)
 
 
 def update_page_counts(project: Project, total_pages: int) -> None:

@@ -1,0 +1,36 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "LT3045",
+  "aliases": ["LT3045EDD", "LT3045IMSE", "LT3045HDD"],
+  "manufacturer": "Analog Devices",
+  "category": "ldo",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/03_LDO_线性稳压/LT3045_ADI.pdf", "Features, p.1：Minimum Output Capacitor 10uF ceramic", "Electrical Characteristics：EN/UV Trip Point Rising 1.24V（typ）", "Pin Configuration：IN / EN/UV / PG / ILIM / SET / OUT / GND"],
+  "pins": {
+    "IN": {"function": "power_in"},
+    "OUT": {"function": "power_out"},
+    "GND": {"function": "ground"},
+    "EN/UV": {"function": "enable", "active": "high", "note": "上升阈值约 1.24V；也可用分压实现 UVLO，不能悬空"},
+    "SET": {"function": "reference_set", "note": "外接 CSET 到地，设定输出电压与噪声"},
+    "ILIM": {"function": "current_limit", "note": "接电阻到地设定限流"},
+    "PG": {"function": "power_good", "note": "开漏输出，使用时需上拉"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "OUT",
+      "min": "10uF",
+      "to": "GND",
+      "confidence": "high",
+      "why": "手册明文：输出端至少 10uF 陶瓷电容，否则环路不稳定"
+    },
+    {
+      "kind": "control_level",
+      "pin": "EN/UV",
+      "expect": "high",
+      "confidence": "medium",
+      "why": "EN/UV 需高于约 1.24V 才使能；常见做法是直接接 IN，若用分压做 UVLO 应确保工作时高于阈值"
+    }
+  ]
+}

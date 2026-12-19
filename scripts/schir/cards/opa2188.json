@@ -1,0 +1,38 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "OPA2188",
+  "aliases": ["OPA188", "OPA2188AIDR", "OPA2188AIDGKR"],
+  "manufacturer": "Texas Instruments",
+  "category": "opamp",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/01_OpAmp_运放/OPA2188_TI.pdf（SBOS525C）", "Layout Guidelines：电源脚 0.1uF 去耦", "Pin Functions：SOIC-8 / VSSOP-8 双运放标准引脚"],
+  "pins": {
+    "OUTA": {"function": "output"},
+    "INA-": {"function": "input_neg"},
+    "INA+": {"function": "input_pos"},
+    "OUTB": {"function": "output"},
+    "INB-": {"function": "input_neg"},
+    "INB+": {"function": "input_pos"},
+    "V+": {"function": "power", "note": "4~36V 或 ±2~±18V"},
+    "V-": {"function": "ground"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "V+",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册 Layout：0.1uF 陶瓷电容紧靠电源脚，DC 精度场合建议再并 10uF；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "V+",
+      "min": "10uF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册：低噪声/高精度应用建议电源端另加 10uF 体电容"
+    }
+  ]
+}

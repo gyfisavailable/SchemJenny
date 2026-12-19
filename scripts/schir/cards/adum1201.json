@@ -1,0 +1,38 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "ADuM1201",
+  "aliases": ["ADuM1200", "ADuM1201ARZ", "ADuM1201BRZ", "ADuM1201CRZ"],
+  "manufacturer": "Analog Devices",
+  "category": "digital_isolator",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": ["datasheet/08_Interface_接口与电平转换/ADuM1201_ADI.pdf", "Pin Configuration / Table：VDD1/VDD2 两侧独立供电（3.0~5.5V），各需 0.1uF 旁路", "Applications Information：两侧电源上电顺序无限制，但须各自去耦"],
+  "pins": {
+    "VDD1": {"function": "power", "note": "侧 1 电源 3.0~5.5V"},
+    "GND1": {"function": "ground"},
+    "VDD2": {"function": "power", "note": "侧 2 电源 3.0~5.5V"},
+    "GND2": {"function": "ground"},
+    "VIA": {"function": "data_in_a"},
+    "VOA": {"function": "data_out_a"},
+    "VIB": {"function": "data_in_b"},
+    "VOB": {"function": "data_out_b"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "VDD1",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "手册：每侧电源脚就近 0.1uF 旁路，否则隔离侧通信误码率上升；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VDD2",
+      "min": "100nF",
+      "to": "GND",
+      "confidence": "medium",
+      "why": "两侧电源必须各自去耦，不能只去耦一侧；0.1uF 去耦属通用旁路做法，整板若已有等效容值即可满足，故按 warning 处理"
+    }
+  ]
+}
