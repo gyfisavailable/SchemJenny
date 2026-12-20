@@ -129,7 +129,8 @@ W_CROSS = 400.0
 W_CORRIDOR = 120.0
 CORRIDOR = 30.0
 #: 跨二级分区时，超过这个距离（曼哈顿）的连接改用网名，不再拉长导线。
-CROSS_GROUP_SPAN = 200.0
+#: 收紧到 40：二级分区之间宁可各挂网名标签，也不为了拉线把两个分区挤在一起。
+CROSS_GROUP_SPAN = 40.0
 #: 同一组内也要拐两个弯、且跨度超过这个值时，同样改用网名。
 LONG_WIRE_SPAN = 320.0
 #: 端点吸附半径（坐标单位，1 单位 = 10 mil）。必须远小于引脚间距。
@@ -651,9 +652,12 @@ class Router:
 
         模拟电路尤其容易踩：VREF / VBIAS / AIN+ / VCM 之类都被关键字表判成电源，
         但页上只有 GND/+5V/AGND 三种符号，于是整页写入失败。
-        所以只有"名字像电源 **且** 有对应符号"才走旗标路径，其余走网名标签。
+
+        判据以**旗标符号存在**为准：工程里既然有该网的旗标符号（flag_templates 来自
+        实际放进页面的旗标），它就是电源网，不必再看名字像不像（D3V3/DVDD 这类
+        带前缀的名字曾被 is_power 漏判，被当信号网沿芯片边布线，把一排引脚并进来）。
         """
-        return is_power(net) and net in self.flag_templates
+        return net in self.flag_templates
 
     def _label_pin(self, key: tuple[str, str], net: str, flag: bool = False) -> None:
         # 能放旗标的电源网只允许旗标；单脚网络没有其他连接对象，不需要网名
@@ -824,7 +828,9 @@ class Router:
         dirs = [(ux, uy), (-uy, ux), (uy, -ux)]
         best = None
         for ddx, ddy in dirs:
-            for dist in (14, 20, 26, 32, 40, 48, 56, 64, 72, 80):
+            # 外推距离上限：原来是 80，会把旗标推到很远处、引线横穿芯片/引脚列。
+            # 收到 38（≈380 mil）；放不下就交给上层兜底（贴脚旗标）。
+            for dist in (14, 20, 26, 32, 38):
                 fx, fy = x + ddx * dist, y + ddy * dist
                 if not self._flag_space(fx, fy, key[0]):
                     continue
@@ -931,17 +937,34 @@ class Router:
                     self._add([(a, y), (b, y)], net)
                 handled.update(row)
                 left = row[0]
-                if not self._place_flag(left, net, 0, 1 if net.upper() != "GND" else -1):
+                # 旗标跟随引脚出线方向；器件旋转保证电源脚朝上、地脚朝下
+                # （见 grouplayout 的电源朝向打分），所以旗标自然不倒。
+                fdy = -1 if is_gnd(net) else 1
+                placed = self._place_flag(left, net, 0, fdy)
+                if not placed:
                     for k in row:
                         if self._place_flag(k, net, *_pin_dir(self.components[k[0]], k[1])):
-                            pass
+                            placed = True
+                            break
+                if not placed:
+                    # 整行都放不下旗标（被信号线/器件占位）：至少贴脚放一个，
+                    # 否则这根合并总线 net="" 又无旗标 → 该网失去网名（实测 3V3 丢端口）
+                    k = row[0]
+                    fx, fy = self.pin_xy[k]
+                    pdx, pdy = _pin_dir(self.components[k[0]], k[1])
+                    self.result.operations.append({
+                        "op": "add_flag", "template": net, "net": net,
+                        "x": fx, "y": fy,
+                        "rotation": self._flag_rotation(net, pdx, pdy),
+                    })
+                    self.flag_rects.append((fx - 12, fy - 12, fx + 12, fy + 12))
+                    self.result.warnings.append(f"电源脚 {k[0]}.{k[1]} 放不下旗标，已贴脚放置")
             # 竖排（IC 边缘）的电源/地脚汇成竖直总线，只挂一个旗标
             self._bus_power_columns(net, keys, handled)
             for k in keys:
                 if k in handled:
                     continue
-                comp = self.components[k[0]]
-                dx, dy = _pin_dir(comp, k[1])
+                dx, dy = _pin_dir(self.components[k[0]], k[1])
                 if not self._place_flag(k, net, dx, dy):
                     # 电源不生成网名；极端情况下把旗标直接贴到引脚上
                     x, y = self.pin_xy[k]

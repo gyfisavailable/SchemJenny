@@ -123,14 +123,37 @@ def plan_patch(project, spec: dict[str, Any]) -> PatchPlan:
                 continue
             hits = [(rid, payload) for rid, payload in all_attrs
                     if payload.get("key") == "NET" and payload.get("value") == old_name]
-            if not hits:
+            # 电源/地网的网名存在旗标实例的 "Global Net Name"（老工程可能只有 "Name"）
+            # —— 改名要直接改旗标自身的这两条属性，否则只改导线会把网拆开。
+            flag_ids: set[str] = set()
+            flag_hits: list[tuple[str, dict]] = []
+            for f in ir.flags:
+                if f.page != page_key or str(f.value or "") != old_name:
+                    continue
+                kids = attrs_by_parent.get(f.primitive_id, {})
+                for key in ("Global Net Name", "Name"):
+                    item = kids.get(key)
+                    if not item:
+                        continue
+                    rid, payload = item
+                    if payload.get("value") == old_name:
+                        flag_hits.append((rid, payload))
+                        flag_ids.add(f.primitive_id)
+            seen: set[str] = set()
+            edits: list[PatchEdit] = []
+            for rid, _payload in hits + flag_hits:
+                if rid in seen:
+                    continue
+                seen.add(rid)
+                edits.append(PatchEdit(rid, old_name, new_name))
+            if not edits:
                 plan.errors.append(
-                    f"ops[{i}] 没有找到网名为 {old_name!r} 的 NET 属性"
-                    "（电源/地网的网名来自符号，不支持改名）")
+                    f"ops[{i}] 没有找到网名为 {old_name!r} 的 NET 属性或同名旗标")
                 continue
             plan.ops.append(PatchOp(
-                "rename_net", f"网 {old_name} → {new_name}（{len(hits)} 处）",
-                [PatchEdit(rid, old_name, new_name) for rid, _ in hits]))
+                "rename_net",
+                f"网 {old_name} → {new_name}（导线 {len(hits)} 处 + 旗标 {len(flag_ids)} 个）",
+                edits))
 
         else:
             plan.errors.append(f"ops[{i}] 不支持的操作类型 {kind!r}")

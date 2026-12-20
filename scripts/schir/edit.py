@@ -265,6 +265,25 @@ def plan_edits(project: Project, spec: dict[str, Any]) -> EditPlan:
             )
             continue
 
+        if kind == "set_attr":
+            recs, err = _plan_set_attr(ctx, raw, ticket, idx)
+            if err:
+                plan.errors.append(err)
+                continue
+            records.extend(recs)
+            plan.operations.append(
+                EditOperation(
+                    kind=kind,
+                    summary=f"改属性 {raw.get('id') or raw.get('component')}"
+                            f".{raw.get('key')} → {raw.get('value')!r}",
+                    page=page_key,
+                    region="",
+                    data={"id": raw.get("id") or raw.get("component"),
+                          "key": raw.get("key"), "value": raw.get("value")},
+                )
+            )
+            continue
+
         if kind == "move_component":
             recs, ref, err = _plan_move_component(
                 ctx, ir, raw, region_ref, ticket, idx
@@ -766,6 +785,29 @@ def _plan_add_component(
             recs.append(record_line("ATTR", ticket,
                                     new_id(f"{region.page}:{ref}:ATTR:Value"), base))
     return recs, ref, None
+
+
+def _plan_set_attr(ctx, raw: dict[str, Any], ticket: int, idx: int):
+    """改已存在对象的一个 ATTR 值：同 id 追加更高 ticket 的记录（覆盖语义）。
+
+    用于“直接改电源旗标的网络名”：旗标的 ``Global Net Name`` / ``Name``。
+    ``id`` 是 COMPONENT 记录的 id（旗标无位号，按 id 指定）。
+    """
+    cid = str(raw.get("id") or raw.get("component") or "").strip()
+    key = str(raw.get("key") or "").strip()
+    if not cid or not key:
+        return [], f"operations[{idx}] set_attr 需要 id（组件 id）与 key"
+    hits = [(ident, payload) for (typ, ident), payload in ctx.state.items()
+            if typ == "ATTR" and isinstance(payload, dict) and ident
+            and payload.get("parentId") == cid and payload.get("key") == key]
+    if not hits:
+        return [], f"operations[{idx}] 组件 {cid} 上没有属性 {key!r}"
+    recs: list[str] = []
+    for k, (ident, payload) in enumerate(hits):
+        p2 = dict(payload)
+        p2["value"] = raw.get("value")
+        recs.append(record_line("ATTR", ticket + k, ident, p2))
+    return recs, None
 
 
 def _plan_move_component(

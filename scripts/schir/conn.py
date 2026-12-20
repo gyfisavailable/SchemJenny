@@ -124,6 +124,13 @@ def solve(ir: SchematicIR, universal: UniversalSettings | None = None) -> Netlis
         for other in nodes[1:]:
             uf.union(first, other)
 
+    # 2 脚短接符号（Short-Symbol）把其两个引脚所接的导线并成同一网络。
+    # 它不是器件（kind=sheet，无位号），不参与网表引脚统计，只做 net-tie 桥接。
+    for pi, part in enumerate(parts):
+        if part.kind != "sheet" or len(part.pins) != 2:
+            continue
+        uf.union(("P", pi, 0), ("P", pi, 1))
+
     # ---- 3) 网名来源：导线 net + 旗标名 -----------------------------------
     name_to_nodes: dict[str, list[Node]] = defaultdict(list)
     for wi, w in enumerate(wires):

@@ -86,6 +86,14 @@ python scripts/schpage.py <工程.eprj3> \
 python scripts/schdesign.py <工程.eprj3> --spec design.json
 python scripts/schdesign.py <工程.eprj3> --spec design.json --layout-only --apply --yes
 python scripts/schdesign.py <工程.eprj3> --spec design.json --apply --yes
+
+# 跨工程“抄电路”：把参考工程的图页整页导入，位号避让/去短接符/改网名/删旧件
+python scripts/schcopy.py <工程.eprj3> --spec copy.json
+python scripts/schcopy.py <工程.eprj3> --spec copy.json --apply --yes
+
+# 分区规范校验：一级分区框 / design.json 的二级分组（只读）
+python scripts/schpartition.py <工程.eprj3>
+python scripts/schpartition.py <工程.eprj3> --spec design.json
 ```
 
 在 Agent 中调用时，建议给脚本绝对路径，例如：
@@ -281,6 +289,8 @@ scripts/
   schfix.py                  修正 CLI（默认 dry-run）
   schemedit.py               区域化编辑/设计 CLI（默认 dry-run）
   schpage.py                 新建图页 CLI（默认 dry-run）
+  schcopy.py                 跨工程“抄电路” CLI（默认 dry-run）
+  schpartition.py            分区规范校验 CLI（只读）
   schdesign.py               网表驱动设计 CLI（默认 dry-run）
   schsemantic.py             语义 IR + 布局意图 CLI（只读）
   schlib.py                  设计阶段库解析（lcsc/query → resolved）
@@ -295,6 +305,8 @@ references/
   design-workflow.md         网表驱动设计 spec、布局/连线与复验
   semantic-layer.md          电路语义层、布局意图与审核器
   library-placement.md       从 EDA 综合库搜索/放置器件
+  copy-workflow.md           跨工程“抄电路” spec、导入规则与复验
+  partition-guide.md         分区规范：一级/二级分区规则、命名、阈值与规则速查
 ```
 
 ## 设计取舍

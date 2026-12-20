@@ -22,17 +22,53 @@ class Term:
     out_net: str = ""
 
 
+def terminal_pins(comp: Any, pin_net: dict[tuple[str, str], str]) -> list[str]:
+    """实际接在网上的引脚号（悬空脚不算）。
+
+    多脚封装里只接两脚的器件（典型：4 脚轻触开关只接 NRST/GND）——模板的
+    两脚件判据、朝向、可选件识别都只看这些引脚，悬空脚不参与。
+    """
+    return [p.number for p in comp.part.pins
+            if pin_net.get((comp.ref, p.number))]
+
+
+def is_two_terminal(comp: Any, pin_net: dict[tuple[str, str], str]) -> bool:
+    """电气上是不是「两脚件」：只有 2 个脚接入电路，且落在 2 个不同网络上。
+
+    只看**接入电路**的脚数，不看符号总脚数：4 脚轻触开关只接 2 脚时，
+    串并联 / 桥式 / 选配件检测（去耦电容、串联匹配电阻）都按两脚件处理。
+    多脚芯片（如 48 脚 MCU、四脚晶振的 2 电极 + 2 地）不符合。
+    """
+    pins = terminal_pins(comp, pin_net)
+    if len(pins) != 2:
+        return False
+    a = pin_net.get((comp.ref, pins[0]))
+    b = pin_net.get((comp.ref, pins[1]))
+    return bool(a and b and a != b)
+
+
+def two_terminal_pins(comp: Any, pin_net: dict[tuple[str, str], str]) -> list[str]:
+    """两脚件的两个接入引脚号；不是两脚件时返回空列表。"""
+    return terminal_pins(comp, pin_net) if is_two_terminal(comp, pin_net) else []
+
+
 def _pin_nets(comp: Any, nets: dict[str, list[str]]) -> tuple[str, str] | None:
-    if len(comp.part.pins) != 2:
-        return None
-    vals: list[str] = []
+    """器件电气上是两端元件时返回 (net_a, net_b)，否则 None。
+
+    支持多脚但只有两个脚接入电路的器件（如 4 脚轻触开关：两个脚接
+    NRST/GND，另两个脚悬空）——复位块因此能整个归一个二级分区，不必把
+    按键拆出去。判据是「接入电路的引脚恰好 2 个」（两脚同网短路由调用方
+    处理，例如 build_topology 会跳过它）。
+    """
+    attached: list[str] = []
     for pin in comp.part.pins:
         token = f"{comp.ref}.{pin.number}"
         net = next((n for n, pins in nets.items() if token in pins), "")
-        if not net:
-            return None
-        vals.append(net)
-    return vals[0], vals[1]
+        if net:
+            attached.append(net)
+    if len(attached) != 2:
+        return None
+    return attached[0], attached[1]
 
 
 def _connected(nodes: set[str], edges: list[tuple[str, str, Term]], source: str, sink: str) -> bool:

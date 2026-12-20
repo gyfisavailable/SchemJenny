@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -24,7 +25,20 @@ from .ir import Part
 POWER_WORDS = {
     "GND", "AGND", "DGND", "VSS", "VEE", "VCC", "VDD", "VBAT", "VIN", "VBUS",
     "+3V3", "3V3", "+5V", "5V", "+12V", "12V", "VREF", "VDD_LDO",
+    # 带前缀的数字/模拟/IO 电源（D3V3 之类不在形如 3V3 的数字式里）
+    "D3V3", "DVDD", "AVDD", "IOVDD", "VDDIO", "DVCC", "AVCC", "VDDA", "VCCA",
+    "DVDDIO", "VCCIO",
 }
+
+#: 形如 ``3V3`` / ``+12V`` / ``5V``，或带字母前缀的 ``D3V3`` 这类电源名。
+_RAIL_NUM_RE = re.compile(r"^\+?\d+V\d*$|^[A-Z]{1,4}\d+V\d+$")
+
+
+def is_power(net: str) -> bool:
+    up = str(net or "").strip().upper()
+    if not up:
+        return False
+    return up in POWER_WORDS or bool(_RAIL_NUM_RE.match(up))
 
 
 @dataclass
@@ -40,20 +54,18 @@ class Pattern:
 GND_NAMES = {"GND", "AGND", "DGND", "VSS", "VEE"}
 
 
-def is_power(net: str) -> bool:
-    return str(net or "").strip().upper() in POWER_WORDS
-
-
 def flag_rotation(net: str, dx: float, dy: float) -> float:
     """电源/接地旗标的旋转角（90° 的整数倍）。
 
-    ``(dx, dy)`` 是**从连线端点到旗标**的方向。
+    ``(dx, dy)`` 是**从连线端点到旗标**的方向，旗标跟着引脚出线方向走：
+    符号的横杠始终背向连接线（地朝下、电源朝上只由器件摆放方向来保证）。
 
-    * 接地网（GND/AGND/DGND/VSS/…）：符号横杠朝下。旗标在端点下方 → ``0``；
+    * 接地网（GND/AGND/DGND/VSS/…）：旗标在端点下方 → ``0``；
       在端点上方 → ``180``；水平时按左右给 ``90/270``。
-    * 电源网（+3V3/VDD/…）：符号朝上，规则与地**相反**：旗标在端点上方 → ``0``。
+    * 电源网（+3V3/VDD/…）：与地**相反**：旗标在端点上方 → ``0``。
 
-    这条「地与电源互为镜像」的约定是三处调用方共用的，写错会让地符号倒画。
+    要让旗标自然朝上/朝下（而不是被旋转 180° 后倒过来），应由**器件旋转**
+    保证：接电源的脚朝上、接地的脚朝下（见 `grouplayout` 的电源朝向打分）。
     """
     if is_gnd(net):
         if dy < 0:
@@ -140,19 +152,28 @@ def detect_patterns(parts: list[Part], nets: dict[str, list[str]]) -> list[Patte
             patterns.append(Pattern("decoupling", [p.ref], meta={"nets": ns}))
             used.add(p.ref)
 
-    # 晶振：Y/X 两脚 + 两颗电容到 GND
+    # 晶振：Y/X（两脚无源，或四脚无源：2 电极 + 2 外壳地）+ 两颗负载电容到 GND
     for p in parts:
-        if not _is_crystal(p) or not _two_pin(p) or p.ref in used:
+        if not _is_crystal(p) or p.ref in used:
+            continue
+        if len(p.pins) < 2:
             continue
         ns = _nets_of(p, pin_net)
-        if len([n for n in ns if n]) < 2:
+        # 电极网：排除 GND（四脚无源晶振有 2 个外壳地脚）
+        sig = [n for n in ns if n and n.upper() != "GND"]
+        if len(sig) < 2:
+            continue
+        # 有源晶振（VCC/GND/OUT/EN）：带电源网，不是无源晶振 + 负载电容
+        if any(is_power(n) for n in sig):
             continue
         caps = []
         for c in parts:
             if not _is_cap(c) or not _two_pin(c) or c.ref in used:
                 continue
             cns = _nets_of(c, pin_net)
-            if any(n in ns for n in cns) and any(n.upper() == "GND" for n in cns):
+            # 必须有一端接在**电极网**（sig）上、另一端接 GND；
+            # 不能拿 ns（含晶振自身的地脚）去比，否则任意去耦电容都会被认成负载电容。
+            if any(n in sig for n in cns) and any(n.upper() == "GND" for n in cns):
                 caps.append(c.ref)
         patterns.append(Pattern("crystal", [p.ref] + caps, anchor=anchor.ref if anchor else "",
                                 meta={"nets": ns}))

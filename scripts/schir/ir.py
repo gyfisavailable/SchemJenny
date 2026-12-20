@@ -431,6 +431,26 @@ def _build_device_attr_index(blocks: Iterable[logdoc.DocBlock]) -> dict[str, dic
     return index
 
 
+def _build_device_uuid_index(blocks: Iterable[logdoc.DocBlock]) -> dict[str, dict[str, Any]]:
+    """DEVICE 文档 uuid -> 默认属性。
+
+    有些工程（如从外部导入的 LCEDA 页）实例上只写了 ``Device`` uuid 而**没有**
+    ``DeviceName``；``_device_name_of`` 取不到名字，GND/电源符号就拿不到器件文档里的
+    ``Global Net Name``，被误判成无引脚的图框（整页地网络会断）。这里按 uuid 兜底。
+    """
+    index: dict[str, dict[str, Any]] = {}
+    for block in blocks:
+        if block.doc_type != "DEVICE":
+            continue
+        meta = block.state().get(("META", "META"))
+        if not isinstance(meta, dict):
+            continue
+        attrs = meta.get("attributes")
+        if isinstance(attrs, dict) and attrs and block.uuid:
+            index[str(block.uuid)] = dict(attrs)
+    return index
+
+
 def _is_unset(val: Any) -> bool:
     """属性是否"未设置"。EDA 把未设置的属性写成字符串 ``"None"``。"""
     if val is None:
@@ -466,9 +486,11 @@ def build_ir(project: Project, pages: Iterable[PageRef] | None = None) -> Schema
         total_blocks += len(blocks)
         pin_index = _build_part_pin_index(blocks)
         device_attrs = _build_device_attr_index(blocks)
+        device_by_uuid = _build_device_uuid_index(blocks)
 
         for block in logdoc.page_blocks(blocks):
-            _consume_page(ir, page, block.state(), pin_index, device_attrs)
+            _consume_page(ir, page, block.state(), pin_index, device_attrs,
+                          device_by_uuid)
 
     ir.stats = {
         "pages": len(targets),
@@ -492,6 +514,7 @@ def _consume_page(
     state: dict[tuple[str | None, str | None], Any],
     pin_index: dict[str, list[_PinDef]],
     device_attrs: dict[str, dict[str, Any]] | None = None,
+    device_by_uuid: dict[str, dict[str, Any]] | None = None,
 ) -> None:
     # ---- 属性反查表：parentId -> {key: value} -----------------------------
     attrs: dict[str, dict[str, Any]] = {}
@@ -520,11 +543,13 @@ def _consume_page(
         # 回落到器件文档。EDA 放的 GND/电源符号靠这一步才能拿到
         # `Global Net Name`（见 _build_device_attr_index）。
         dev_name = _device_name_of(own)
-        if device_attrs and dev_name:
-            defaults = device_attrs.get(dev_name)
-            if defaults:
-                own = {**defaults,
-                       **{k: v for k, v in own.items() if not _is_unset(v)}}
+        defaults = device_attrs.get(dev_name) if (device_attrs and dev_name) else None
+        if not defaults and device_by_uuid:
+            # 外部导入页实例只有 Device uuid、没有 DeviceName —— 按 uuid 取默认属性
+            defaults = device_by_uuid.get(str(own.get("Device") or ""))
+        if defaults:
+            own = {**defaults,
+                   **{k: v for k, v in own.items() if not _is_unset(v)}}
 
         # 先按符号 uuid 取引脚定义（缺失时退回 partId），再据此分类
         symbol_key = str(own.get("Symbol") or "")
@@ -556,7 +581,28 @@ def _consume_page(
                 )
             ]
         elif kind == "sheet":
-            pins = []
+            # 2 脚「短接符号」（Short-Symbol）没有位号、不属于器件，但电气上是
+            # 把两条导线并成一个网络。给它 2 个引脚，供连接性求解器按 net-tie 处理；
+            # 其余图框/端口没有 2 脚，仍保持无引脚。
+            if len(pin_defs) == 2:
+                pins = []
+                for pd in pin_defs:
+                    ax, ay = transform_point(pd.x, pd.y, ox, oy, rot, mirror)
+                    pins.append(
+                        Pin(
+                            number=pd.number,
+                            name=pd.name,
+                            x=_round(ax),
+                            y=_round(ay),
+                            pin_type=pd.pin_type,
+                            local_id=pd.local_id,
+                            primitive_id=f"{ident}-{pd.local_id}" if ident and pd.local_id else "",
+                            local_x=pd.x,
+                            local_y=pd.y,
+                        )
+                    )
+            else:
+                pins = []
         else:
             pins = []
             for pd in pin_defs:

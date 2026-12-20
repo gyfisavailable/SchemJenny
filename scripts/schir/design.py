@@ -21,16 +21,17 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .conn import Netlist, solve
-from .geom import inward_rotation
+from .geom import exit_dirs, inward_rotation, two_terminal_exits
 from .ir import Part, Pin, Region, SchematicIR, build_ir, region_size_for_pins, transform_point
-from .patterns import Pattern, detect_patterns, pattern_map, is_gnd, flag_rotation
+from .patterns import Pattern, detect_patterns, pattern_map, is_gnd, is_power, flag_rotation
 from .project import Project
-from .twoterm import build_topology, layout_topology
+from .twoterm import _pin_nets, build_topology, layout_topology, terminal_pins
 
 
 PAD = 10.0
 MARGIN = 8.0
-GAP = 4.0
+#: 行式布局的器件间距。原 4 太挤（器件贴在一起看不清）。
+GAP = 20.0
 STUB_LEN = 10.0
 POWER_NETS = {
     "GND", "AGND", "DGND", "VSS", "VEE", "VCC", "VDD", "VBAT", "VIN", "VBUS",
@@ -73,6 +74,8 @@ class DesignPlan:
     layout_mode: str = "script"
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    #: 分区规范校验结果（结构化，见 partition_rules.validate_spec_partitions）
+    partition_issues: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -196,8 +199,61 @@ def _fit_in_region(comp: "DesignComponent", region: "Region",
                                    for p in comp.part.pins)))
 
 
-def _place(components: list[DesignComponent], region: Region) -> None:
+def _orient_power_components(components: list[DesignComponent],
+                             nets: dict[str, list[str]] | None) -> None:
+    """两脚件旋转：接电源的脚朝上、接地的脚朝下。
+
+    旗标跟随引脚出线方向旋转（``patterns.flag_rotation``），所以电源/地
+    旗标要自然竖立，只能靠**器件旋转**让电源脚朝上、地脚朝下。
+    只动两脚件；多脚芯片的朝向由布局决定。
+    """
+    pin_net: dict[tuple[str, str], str] = {}
+    for net, pins in (nets or {}).items():
+        for item in pins or []:
+            text = str(item)
+            if "." not in text:
+                continue
+            ref, num = text.split(".", 1)
+            pin_net[(ref, num)] = str(net)
+    for comp in components:
+        # 两脚件判据看「接入电路的脚」：多脚件只接两脚（4 脚轻触开关）也按两脚件
+        nums = terminal_pins(comp, pin_net)
+        if len(nums) != 2:
+            continue
+        if pin_net.get((comp.ref, nums[0])) == pin_net.get((comp.ref, nums[1])):
+            continue
+        linked = [pin_net.get((comp.ref, num)) for num in nums]
+        if not any(n and (is_gnd(n) or is_power(n)) for n in linked):
+            continue
+        best = None
+        for rot in (0.0, 90.0, 180.0, 270.0):
+            exits = two_terminal_exits(comp.part, rot, comp.mirror, nums)
+            pen = 0.0
+            for num in nums:
+                net = pin_net.get((comp.ref, num))
+                if not net:
+                    continue
+                _ex, ey = exits.get(num, (0.0, 0.0))
+                if is_gnd(net):
+                    pen += 0.0 if ey < -0.5 else (3.0 if ey > 0.5 else 1.0)
+                elif is_power(net):
+                    pen += 0.0 if ey > 0.5 else (3.0 if ey < -0.5 else 1.0)
+            key = (pen, 0 if abs(rot - comp.rotation) < 1e-6 else 1, rot)
+            if best is None or key < best[0]:
+                best = (key, rot)
+        if best is None:
+            continue
+        rot = best[1]
+        if abs(rot - comp.rotation) > 1e-6:
+            comp.rotation = rot
+            comp.bbox = _bbox(comp.part, rot, comp.mirror)
+
+
+def _place(components: list[DesignComponent], region: Region,
+           nets: dict[str, list[str]] | None = None) -> None:
     """确定性行式布局：大件在前，行内从左到右，行间从上到下。"""
+    _orient_power_components(components, nets)
+
     def rank(c: DesignComponent) -> tuple[int, str]:
         up = c.ref.upper()
         if up.startswith("U") or up.startswith("IC"):
@@ -262,7 +318,6 @@ def _place(components: list[DesignComponent], region: Region) -> None:
 #: 连接脚间距候选组。布局结果对间距很敏感（贪心 + 离散候选），
 #: 所以不靠手调权重，而是每组都真跑一遍布线，按结果打分取最优。
 LAYOUT_GAP_PRESETS: tuple[tuple[float, ...], ...] = (
-    (20.0, 30.0, 40.0, 55.0, 70.0, 90.0, 120.0, 160.0, 210.0, 280.0),
     (30.0, 40.0, 50.0, 65.0, 80.0, 100.0, 130.0, 165.0, 210.0, 280.0),
     (40.0, 50.0, 60.0, 75.0, 90.0, 110.0, 135.0, 170.0, 215.0, 285.0),
     (50.0, 60.0, 70.0, 85.0, 100.0, 120.0, 145.0, 175.0, 215.0, 285.0),
@@ -289,14 +344,26 @@ def _best_layout(components: list[DesignComponent], patterns: list[Pattern],
     from .router import rank_route, route, score_route
 
     groups_spec = spec.get("layout_groups") or spec.get("groups") or []
+    if not groups_spec:
+        # 没有显式 layout_groups 时，把模式识别出的晶振电路（晶振+负载电容）
+        # 当作二级分区块参与布局：否则个体贪心会把两个晶振电路互相插进对方
+        # 的缝隙里（先放晶振、再放电容，第二个晶振已经占位后电容只能硬塞）。
+        groups_spec = [
+            {"label": f"crystal:{p.parts[0]}", "members": list(p.parts)}
+            for p in patterns if p.kind == "crystal" and len(p.parts) >= 2
+        ]
     best: tuple[float, tuple, list[DesignComponent], list[dict[str, Any]], Any] | None = None
     for preset in LAYOUT_GAP_PRESETS:
         trial = _clone_components(components)
         slots: list[dict[str, Any]] = []
         try:
-            layout_design(trial, expected, region, groups=groups_spec,
-                          flag_slots=slots, gap_steps=preset)
+            laid = layout_design(trial, expected, region, groups=groups_spec,
+                                 flag_slots=slots, gap_steps=preset)
         except ValueError:
+            continue
+        if laid.get("unplaced"):
+            # 有器件没摆进去（停在 (0,0)）：布线结果会引用旧坐标，
+            # 写入时旗标/导线落到分区外。这一候选直接作废。
             continue
         slot_rects = [(s["x"] - 12, s["y"] - 12, s["x"] + 12, s["y"] + 12) for s in slots]
         routed = route(trial, expected, region, flag_templates,
@@ -574,11 +641,15 @@ def _arrange_group_flow(group: dict[str, Any], nets: dict[str, list[str]]) -> No
 
 
 def _arrange_group_two_terminal(group: dict[str, Any], nets: dict[str, list[str]]) -> bool:
-    """所有成员都是两脚件时，尝试串并联模板；否则返回 False。"""
+    """所有成员都是两脚件时，尝试串并联模板；否则返回 False。
+
+    两脚件判据是「接入电路的脚恰为 2 个」（`twoterm._pin_nets`）：多脚件只
+    接两脚时按两脚件处理（4 脚轻触开关等），悬空脚不参与。
+    """
     comps: list[DesignComponent] = group["comps"]
     if group.get("two_terminal") is False:
         return False
-    if len(comps) < 2 or any(len(c.part.pins) != 2 for c in comps):
+    if len(comps) < 2 or any(_pin_nets(c, nets) is None for c in comps):
         return False
     term, _source, _sink = build_topology(comps, nets)
     if term is None or term.kind not in ("series", "parallel"):
@@ -909,8 +980,10 @@ def _place_mcu(
             if not _is_power(net):
                 continue
             px, py = pin_pos[pin.number]
+            # 旗标跟随引脚出线方向；器件旋转保证电源脚朝上、地脚朝下
             dx, dy = _pin_dir(anchor, pin.number)
-            for dist in (14, 20, 26, 32, 40, 48, 56, 64, 72, 80):
+            # 与 router._place_flag 同一上限 38：槽位放太远会让旗标引线横穿芯片
+            for dist in (14, 20, 26, 32, 38):
                 fx, fy = px + dx * dist, py + dy * dist
                 rect = (fx - 12, fy - 12, fx + 12, fy + 12)
                 if not (inner_x1 <= rect[0] and rect[2] <= inner_x2 and
@@ -1278,7 +1351,10 @@ def _pin_abs(comp: DesignComponent, number: str) -> tuple[float, float]:
         raise ValueError(f"{comp.ref} 没有引脚 {number}")
     dx, dy = _local_offset(comp.part, pin)
     rx, ry = transform_point(dx, dy, 0, 0, comp.rotation, comp.mirror)
-    return comp.x + rx, comp.y + ry
+    # 旋转 90/270 的 cos/sin 不是精确 0/1（如 6.1e-17），引脚坐标带尾数噪声会把
+    # 导线判成「非水平/垂直」而整批拒绝（plan_add_wire 要求 a[0]==b[0] 或 a[1]==b[1]）。
+    # 坐标本身在 10 mil 网格上，归到 1e-4 不影响几何。
+    return round(comp.x + rx, 4), round(comp.y + ry, 4)
 
 
 def _pin_dir(comp: DesignComponent, number: str) -> tuple[float, float]:
@@ -1527,6 +1603,17 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
             f"按 {total_pins} 脚建议 {tier} {tw:g}×{th:g}"
         )
 
+    # 分区规范校验（references/partition-guide.md）：二级分组覆盖/互斥/命名/阈值。
+    # 结构性错误直接拦下（不进入布局），规范类 warning 进 plan.warnings；
+    # spec 里写 "partition_policy": "strict" 时规范类 warning 升级为 error。
+    from .partition_rules import validate_spec_partitions
+    for _pi in validate_spec_partitions(spec, [c.ref for c in components],
+                                        region_label=region.label or region.id):
+        plan.partition_issues.append(_pi.to_dict())
+        (plan.errors if _pi.severity == "error" else plan.warnings).append(_pi.message)
+    if plan.errors:
+        return plan
+
     # 校验网表引脚存在
     comp_by_ref = {c.ref: c for c in components}
     expected: dict[str, list[str]] = {}
@@ -1626,7 +1713,8 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
     # 与"用模板还是脚本求解"是两件事：给了二级分区就用模板，否则用脚本。
     # 早先把 existing 直接当成非 template 分支处理，结果模板根本没跑、
     # 器件被旧脚本布局随手排成一条（电桥的四臂被拆散）。
-    solver_mode = "template" if (layout_mode in ("template", "rebuild")
+    # rebuild 没有二级分区时也要能走脚本布局（否则 plan_layout 会报"需要 layout_groups"）。
+    solver_mode = "template" if (layout_mode == "template"
                                  or (relayout and group_specs)) else "script"
 
     routed = None
@@ -1641,10 +1729,13 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
                 picked = _best_layout(components, patterns, region, expected,
                                       spec, {f.value for f in ir.flags}, group_map)
                 if picked is None:
-                    raise ValueError("布局失败：所有候选都放不下")
-                plan.power_flag_slots, routed = picked
+                    # 所有间距候选都摆不下：退回行式布局（routed 留空，稍后按最终坐标布线）
+                    _place(components, region, expected)
+                    plan.warnings.append("多候选布局都放不下，退回行式布局")
+                else:
+                    plan.power_flag_slots, routed = picked
             else:
-                _place(components, region)
+                _place(components, region, expected)
         except ValueError as exc:
             plan.errors.append(str(exc))
             return plan
@@ -1832,6 +1923,79 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
             )
     else:
         plan.warnings.append("仅布局，未布线")
+
+    if route_nets:
+        # 单脚端口网（如 DO0/CLK+ 这类只有 1 个脚的模块边界网）：路由器只布 >=2 脚
+        # 的网，这里补一小段 stub + 网名（有同名旗标符号的电源网用旗标），
+        # 否则重建后这些端口没有名字/没连上（曾导致跨页标签悬空）。
+        # 这些 stub 是布完线才补的——必须避让已有导线/引脚（否则会和别的网短接，
+        # 实测 U1 的 NRST 走线落到 KEY stub 端点，触发 L0.NET_CONFLICT）。
+        flag_nets = {f.value for f in ir.flags}
+
+        def _stub_blocked(ax, ay, bx, by) -> bool:
+            for o in ops:
+                if o.get("op") == "add_wire":
+                    pts = o.get("points") or []
+                    for p1, p2 in zip(pts, pts[1:]):
+                        if (max(min(ax, bx), min(p1[0], p2[0])) <=
+                                min(max(ax, bx), max(p1[0], p2[0])) + 1e-6 and
+                                max(min(ay, by), min(p1[1], p2[1])) <=
+                                min(max(ay, by), max(p1[1], p2[1])) + 1e-6):
+                            return True
+                elif o.get("op") == "add_flag":
+                    fx, fy = float(o.get("x", 0)), float(o.get("y", 0))
+                    if (min(ax, bx) - 1 <= fx <= max(ax, bx) + 1 and
+                            min(ay, by) - 1 <= fy <= max(ay, by) + 1):
+                        return True
+            for other in components:
+                for pin in other.part.pins:
+                    try:
+                        px, py = _pin_abs(other, pin.number)
+                    except (AttributeError, ValueError, StopIteration, IndexError):
+                        continue
+                    if abs(px - ax) < 0.5 and abs(py - ay) < 0.5:
+                        continue
+                    if (min(ax, bx) - 0.6 <= px <= max(ax, bx) + 0.6 and
+                            min(ay, by) - 0.6 <= py <= max(ay, by) + 0.6):
+                        return True
+            return False
+
+        for net, pins in topology_nets.items():
+            if len(pins) != 1:
+                continue
+            ref, num = pins[0].split(".", 1)
+            comp = comp_by_ref.get(ref)
+            if comp is None:
+                continue
+            try:
+                x, y = _pin_abs(comp, num)
+                dx, dy = _pin_dir(comp, num)
+            except (IndexError, StopIteration, AttributeError, ValueError):
+                continue
+            placed = False
+            # stub 先沿引脚出线方向走；旗标/网名自然跟随这个方向
+            dirs = [(dx, dy), (-dy, dx), (-dx, -dy), (dy, -dx)]
+            for sdx, sdy in dirs:
+                # 每个方向再试短长度：引脚旁常被电源总线占满，10 放不下还有 8/5
+                for length in (STUB_LEN, 8.0, 5.0):
+                    bx, by = x + sdx * length, y + sdy * length
+                    if not region.contains(bx, by):
+                        continue
+                    if _stub_blocked(x, y, bx, by):
+                        continue
+                    if net in flag_nets:
+                        ops.append({"op": "add_wire", "points": [[x, y], [bx, by]], "net": ""})
+                        ops.append({"op": "add_flag", "template": net, "net": net,
+                                    "x": bx, "y": by,
+                                    "rotation": flag_rotation(net, sdx, sdy)})
+                    else:
+                        ops.append({"op": "add_wire", "points": [[x, y], [bx, by]], "net": net})
+                    placed = True
+                    break
+                if placed:
+                    break
+            if not placed:
+                plan.warnings.append(f"单脚端口 {net}：stub 各方向都被占，已跳过（保留悬空）")
 
     plan.edit_spec = {"page": region.page, "region": region.label or region.id, "operations": ops}
     return plan

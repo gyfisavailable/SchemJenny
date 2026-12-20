@@ -65,6 +65,10 @@ AI：选模板 + 把器件分配到具名槽位（谁在哪个槽）
 | `place` | | `left` / `right` / `above` / `below` / `edge_left` / … / `center`；缺省取模板默认方位 |
 | `zone` | | `[x1,y1,x2,y2]`；给了就钉死绝对区域，不再参与自动拼装 |
 
+二级分组的写法与命名规范见 `references/partition-guide.md`：一组一模板、一级区恰好
+一个 `place: center` 中心组、组内成员覆盖且互斥、不按器件类型分组。`schdesign` 的
+计划阶段会自动校验（`partition_policy: strict` 可把规范类 warning 升为 error）。
+
 ### slots 的三种写法
 
 ```json

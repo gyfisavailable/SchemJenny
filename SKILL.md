@@ -161,6 +161,11 @@ python "<skill-dir>/scripts/schpart.py" "<工程.eprj3>" --page Schematic1/P1
 python "<skill-dir>/scripts/schpart.py" "<工程.eprj3>" --page Schematic1/P1 --json parts.json
 python "<skill-dir>/scripts/schpart.py" "<工程.eprj3>" --page Schematic1/P1 --apply --yes
 
+# 分区规范校验（一级分区框 / design.json 的二级分组；只读，规则见 references/partition-guide.md）
+python "<skill-dir>/scripts/schpartition.py" "<工程.eprj3>"
+python "<skill-dir>/scripts/schpartition.py" "<工程.eprj3>" --page Schematic1/P3
+python "<skill-dir>/scripts/schpartition.py" "<工程.eprj3>" --spec design.json
+
 # 模块接口契约：导出各一级分区的端口（边界网 + 内外引脚 + 对端模块），改完内部后校验
 # （见 references/module-interface.md）
 python "<skill-dir>/scripts/schmodule.py" "<工程.eprj3>" --page Schematic1/P1 --json contract.json
@@ -170,9 +175,18 @@ python "<skill-dir>/scripts/schmodule.py" "<工程.eprj3>" --page Schematic1/P1 
 python "<skill-dir>/scripts/schreplace.py" "<工程.eprj3>" --spec replace.json
 python "<skill-dir>/scripts/schreplace.py" "<工程.eprj3>" --spec replace.json --apply --yes
 
+# 分区重建（标准步骤）：自动找更宽松的位置（不重叠分区/器件/导线），
+# 当前页放不下就自动新建图页；重建完删旧分区框（接口契约自动校验）
+python "<skill-dir>/scripts/schrebuild.py" "<工程.eprj3>" --page 170MSPSADC/P1 --region "Linear regulators"
+python "<skill-dir>/scripts/schrebuild.py" "<工程.eprj3>" --page 170MSPSADC/P1 --region "Linear regulators" --apply --yes
+
 # 多板工程：按板过滤 / 多单元大器件（ZYNQ bank）同一颗芯片校验 / 悬空脚设计意图豁免
 python "<skill-dir>/scripts/schchip.py" "<工程.eprj3>" --board ZYNQ7020_V1 --ref U7
 python "<skill-dir>/scripts/schcheck.py" "<工程.eprj3>" --board ZYNQ7020_V1 --waivers waivers.json
+
+# 跨工程“抄电路”：把参考工程图页整页导入目标工程（位号避让/去短接符/改网名/删旧件，默认 dry-run）
+python "<skill-dir>/scripts/schcopy.py" "<工程.eprj3>" --spec copy.json
+python "<skill-dir>/scripts/schcopy.py" "<工程.eprj3>" --spec copy.json --apply --yes
 ```
 
 `schcheck` 退出码：`0` 无 error；`1` 存在 error（`--strict` 时 warning 也算）；`2` 参数或读取错误。
@@ -389,6 +403,21 @@ python "<skill-dir>/scripts/schpage.py" "<工程.eprj3>" \
 
 `add_region` 可以直接给 `pins` 让系统选档位并自动找空位；当前页放不下时会提示用 `schpage.py` 新建图页。
 
+### 分区重建：自动选位 / 自动新建图页（标准步骤）
+
+把一个一级分区的内容**重新布局布线**时，不要挤在原分区位置上，用 `schrebuild.py`：
+
+```bash
+python "<skill-dir>/scripts/schrebuild.py" "<工程.eprj3>" --page 170MSPSADC/P1 --region "<分区标签>"
+python "<skill-dir>/scripts/schrebuild.py" "<工程.eprj3>" --page 170MSPSADC/P1 --region "<分区标签>" --apply --yes
+```
+
+- 面积：按分区引脚总数分档（`region_size_for_pins`）× 宽松系数（默认 1.5，`--scale` 可调），且不小于原分区尺寸；
+- 位置：在当前页（现有分区并集范围内）按左上优先找不与其他分区/器件/导线重叠的空位；找不到就自动新建图页，建同名大分区；
+- 重建走 `schreplace` 同网表流程（同 ref 模板 + 端口网名 + 内部无名网临时名，13 类悬空单脚不入网表）；
+- 完成后自动删旧分区框；同页重建的新分区标签带 `(重建)` 后缀（避免重名），新页沿用原标签；
+- 写后校验模块接口契约与网表，失败恢复原页文件。
+
 新页支持分区框、文字，以及跨页克隆元件和电源旗标（自动复制 SYMBOL / DEVICE / FOOTPRINT / BLOB 子文档）。
 
 明确不支持：移动/删除已有元件、自动布线、斜线导线、从零创建符号/封装、跨分区自动连线。详细 spec 与限制见 `references/edit-workflow.md`。
@@ -578,6 +607,61 @@ python "<skill-dir>/scripts/schplace.py" \
 前面 `schplace.py --query/--lcsc` 只保留作临时搜索调试。
 详见 `references/library-placement.md`。
 
+## 工作流 J：跨工程“抄电路”（导入参考页并改造）
+
+从已有工程里搬现成的功能块（电源、射频前端、接口、MCU 核心……）比自己从零画可靠。
+`schcopy.py` 把这件事做成一条可复验的流程：新建目标页 → 拷内嵌符号/封装文档 →
+位号避让重排 → 页内变换（改值 / 去网络短接符 / 删器件 / 改网名）→ 目标页改造
+（删旧器件 / 改网名 / 按引脚改网）→ 写后连通性复验。
+
+1. 写 `copy.json`（格式见 `references/copy-workflow.md`）：`source` 指向参考工程，
+   `pages[]` 列出要导入的源页与新页标题，`target[]` 列出目标工程已有页要做的改造。
+2. 先 dry-run 看计划：会新建几页、位号怎么改、每页删多少短接符/器件、改多少网名。
+3. 确认后 `--apply --yes`；写前自动整目录备份，写后自动复验（连通分组 + 冲突数）。
+4. 复验不过会返回非 0，按 `report["verify"]` 的 `split` / `conflict_names` 排查。
+
+```bash
+python "<skill-dir>/scripts/schcopy.py" "<工程.eprj3>" --spec copy.json
+python "<skill-dir>/scripts/schcopy.py" "<工程.eprj3>" --spec copy.json --apply --yes
+python "<skill-dir>/scripts/schcopy.py" "<工程.eprj3>" --spec copy.json --json report.json
+```
+
+要点：
+
+- **spec 里写源位号**：页内变换（`set_values` / `drop_refs`）在重编号之前执行。
+- **位号整组重编**：某个前缀只要与目标撞号，该前缀全部按「目标最大号 + offset」重排；
+  `Unique ID` 与记录 id 同步重编，避免与目标页撞 id。
+- **短接符（Short-Symbol）**：源工程用它把两条网名并网；导入后 `strip_ties` 删掉它，
+  只碰短接符的网名 stub 整根删，其余导线只在「剪完还挂得上器件/旗标、网名不丢」时剪。
+- **网名映射是全局字符串替换**：跨页连接靠同名网，涉及多页的网名每页都要写。
+- **只改原理图**，不碰 PCB；改完需在 EDA 里同步。
+
+详见 `references/copy-workflow.md`。
+
+## 工作流 K：分区规范（一级 / 二级）
+
+重建或新设计前，先按 `references/partition-guide.md` 定分区，再由脚本校验：
+
+- **一级分区**（图面 `RECT` 框）：可独立命名、重建、复用的功能块。一区一核心；
+  去耦/晶振/复位/上下拉随主芯片；电源按变换级划分；每区典型 5–40 件（>60 拆）、
+  每页 ≤6 区；命名用功能名（`1V8 降压`、`AD9361 射频`），不用 `区1`/`左区`/`所有电容`。
+- **二级分区**（`layout_groups` + 模板）：一级区内部围绕子电路/拓扑的布局组。
+  一组一模板；一级区恰好一个 `place: center` 中心组；一级区内每个器件恰好属于一个组；
+  `members` 与 `slots` 一致；组名不重复、不与一级区同名；不按器件类型分组。
+- **先分区，再器件和网络**；重建时保留已有的一级区边界，只重排区内。
+- 正式 spec 写 `"partition_policy": "strict"`：未分组、占位命名、纯器件类型命名、
+  无中心组、组数/分区数超阈值、缺模板等规范类 warning 升级为 error，spec 不合格时
+  `schdesign` 拒绝生成计划。
+- `schdesign` / `schrebuild` 的计划阶段自动跑 spec 级校验；已有工程用 `schpartition.py` 检查。
+
+```bash
+python "<skill-dir>/scripts/schpartition.py" "<工程.eprj3>"
+python "<skill-dir>/scripts/schpartition.py" "<工程.eprj3>" --page Schematic1/P3
+python "<skill-dir>/scripts/schpartition.py" "<工程.eprj3>" --spec design.json
+```
+
+详见 `references/partition-guide.md`。
+
 ## 结果解读
 
 ### 严重度
@@ -626,6 +710,8 @@ scripts/
   schfix.py                 修正 CLI（默认 dry-run）
   schemedit.py              区域化编辑/设计 CLI（默认 dry-run）
   schpage.py                新建图页 CLI（默认 dry-run）
+  schcopy.py                跨工程“抄电路” CLI（默认 dry-run）
+  schpartition.py           分区规范校验 CLI（只读）
   schdesign.py              网表驱动设计 CLI（默认 dry-run）
   schsemantic.py            语义 IR + 布局意图 CLI（只读）
   schlib.py                 设计阶段库解析（lcsc/query → resolved）
@@ -646,6 +732,8 @@ scripts/
     templates.py            二级分区布局模板 / 槽位分配 / 朝向求解 / 组间拼装
     router.py               wire-first 混合布线 / 电源轨 / 标签回退
     writer.py               `.esch2` 追加写入公共工具
+    pagecopy.py             跨工程图页导入 / 位号避让 / 短接符处理 / 写后复验
+    partition_rules.py      分区规范校验（一级分区框 / 二级 layout_groups）
     checks/                 L0 / L1 / L2 规则与报告
     cards/                  内置知识卡
 references/
@@ -654,6 +742,8 @@ references/
   fix-workflow.md           受控修正、写入语义与回滚
   edit-workflow.md          区域化编辑 spec、操作与限制
   layout-templates.md       二级分区布局模板、槽位语义、组间拼装与实测
+  copy-workflow.md          跨工程“抄电路” spec、导入规则与复验
+  partition-guide.md        分区规范：一级/二级分区规则、命名、阈值与规则速查
 ```
 
 ## 内置知识卡
@@ -670,4 +760,6 @@ references/
 - 网表驱动设计：`references/design-workflow.md`
 - 外部电路识别结果的导入接口：`references/circuit-import.md`
 - 已有原理图的按需修改与差量校验：`references/patch-workflow.md`
+- 跨工程“抄电路”：`references/copy-workflow.md`
+- 分区规范（一级/二级）：`references/partition-guide.md`
 - 许可证：MIT

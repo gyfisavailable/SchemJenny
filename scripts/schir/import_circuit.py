@@ -190,13 +190,19 @@ def to_design_spec(doc: dict[str, Any], project, page: str,
         note = u.get("note") if isinstance(u, dict) else str(u)
         rep.warnings.append(f"识别器标注为存疑：{note}")
 
+    layout_groups = list(doc.get("layout_groups") or [])
+    if layout_mode == "template" and not layout_groups:
+        # 纯识别结果（circuit.json）没有二级分区模板 → 退到脚本布局；
+        # 否则 schdesign 会拒绝：「layout_mode=template 需要 layout_groups 至少有一个二级分区」
+        layout_mode = "script"
+        rep.warnings.append("没有 layout_groups：layout_mode 由 template 退回 script")
     spec = {
         "page": page,
         "region": region,
         "layout_mode": layout_mode,
         "components": comps,
         "nets": nets,
-        "layout_groups": list(doc.get("layout_groups") or []),
+        "layout_groups": layout_groups,
     }
     return spec, rep
 

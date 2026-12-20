@@ -151,13 +151,21 @@ def main() -> int:
     if args.waiver_draft:
         from schir.waivers import draft_waivers
         _draft = draft_waivers(issues)
-        write_json(args.waiver_draft, _draft)
+        try:
+            write_json(args.waiver_draft, _draft)
+        except OSError as exc:
+            print(f"waiver 草稿写入失败：{args.waiver_draft}：{exc}", file=sys.stderr)
+            return 2
         print(f"AI 审查草稿：{os.path.abspath(args.waiver_draft)}"
               f"（{_draft['count']} 组 / {len(_draft['candidates'])} 条候选）")
         print("  → AI 逐条填 reason / confidence 后，用 --waivers 应用降级")
     if args.waivers:
         from schir.waivers import apply_waivers, load_waivers
-        _waivers = load_waivers(args.waivers)
+        try:
+            _waivers = load_waivers(args.waivers)
+        except (OSError, ValueError) as exc:
+            print(f"waivers 文件读取失败：{args.waivers}：{exc}", file=sys.stderr)
+            return 2
         issues, _applied = apply_waivers(issues, _waivers)
         if _applied:
             print(f"已按豁免降级 {len(_applied)} 条（AI 判定设计悬空：error→warning）")

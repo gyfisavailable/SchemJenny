@@ -154,6 +154,37 @@ def exit_dirs(part: Part, rotation: float, mirror: bool) -> dict[str, tuple[floa
     return out
 
 
+def two_terminal_exits(part: Part, rotation: float, mirror: bool,
+                       terminals: list[str]) -> dict[str, tuple[float, float]]:
+    """按「只接入 2 个脚」把器件当两脚件时的出线方向。
+
+    多脚封装里只接两脚（如 4 脚轻触开关只用 1/2 脚）时，几何上的四角引脚
+    出线永远水平，使模板的 ``aim: signal up / gnd down`` 无法满足、并排定位
+    也把悬空脚算进去。电气上它就是两端口器件：两个接入脚沿自身轴线各自向外
+    出线（与 ``exit_dirs`` 对两脚件的处理一致），其余悬空脚保留原方向。
+    """
+    exits = exit_dirs(part, rotation, mirror)
+    if len(terminals) != 2:
+        return exits
+    offs = rotated_offsets(part, rotation, mirror)
+    a, b = terminals
+    if a not in offs or b not in offs:
+        return exits
+    ax, ay = offs[a]
+    bx, by = offs[b]
+    dx, dy = bx - ax, by - ay
+    if abs(dx) < 1e-9 and abs(dy) < 1e-9:
+        return exits
+    if abs(dx) >= abs(dy):
+        axis = (1.0 if dx > 0 else -1.0, 0.0)
+    else:
+        axis = (0.0, 1.0 if dy > 0 else -1.0)
+    out = dict(exits)
+    out[a] = (-axis[0], -axis[1])
+    out[b] = axis
+    return out
+
+
 def abs_rect(rect: tuple[float, float, float, float], x: float, y: float) -> tuple[float, float, float, float]:
     return (rect[0] + x, rect[1] + y, rect[2] + x, rect[3] + y)
 

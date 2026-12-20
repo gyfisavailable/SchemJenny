@@ -577,6 +577,26 @@ def build_edit_spec(project, spec: dict[str, Any]) -> BuildResult:
             if xy is None:
                 res.errors.append(f"ops[{i}] {ref} 没有引脚 {pno}")
                 continue
+            if kind == "rewire_pin":
+                _new_net = str(raw.get("net") or "").strip()
+                _pin_obj = next((q for q in target.pins if q.number == pno), None)
+                if _new_net and _pin_obj is not None:
+                    from .fix import _flag_on_wire_from
+                    from .patterns import is_power
+                    _flag = _flag_on_wire_from(ir, page, _pin_obj)
+                    if (_flag is not None and is_power(_new_net)
+                            and any(f.value == _new_net for f in ir.flags)):
+                        # 引脚经一根导线只接一个局部电源旗标 → 直接改旗标网名，
+                        # 不删线、不新建旗标（“改连接 = 改电源旗标名”）。
+                        ops.append({"op": "set_attr", "id": _flag.primitive_id,
+                                    "key": "Global Net Name", "value": _new_net})
+                        if "Name" in (_flag.properties or {}):
+                            ops.append({"op": "set_attr", "id": _flag.primitive_id,
+                                        "key": "Name", "value": _new_net})
+                        res.warnings.append(
+                            f"ops[{i}] {pin_ref} 经局部旗标接 {_flag.value} → "
+                            f"直接改旗标网络名为 {_new_net}")
+                        continue
             wires = _wires_at_pin(ir, page, xy)
             if not wires:
                 res.warnings.append(f"ops[{i}] {pin_ref} 当前没有导线")

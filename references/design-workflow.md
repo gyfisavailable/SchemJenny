@@ -19,6 +19,12 @@ AI 只负责**电路设计**：
 
 AI **不写**坐标、导线折点、标签位置。这条分工来自 yolopcb 的 `sch_build.py / sch_layout.py / label_connect.py` 实践：LLM 直接算几何会产生页面外坐标、悬空脚、T 接短路等系统性问题。
 
+分区怎么写、怎么命名见 `references/partition-guide.md`：一级分区（功能块）先定，
+二级 `layout_groups` 一组一模板、一级区恰好一个 `place: center` 中心组、组内成员
+覆盖且互斥、不按器件类型分组。spec 写 `"partition_policy": "strict"` 可把规范类
+warning 升级为 error；`build_design_plan` 的计划阶段会自动校验（结果在
+`plan.partition_issues`，`schdesign --json` 同名字段）。
+
 ## 命令
 
 ```bash

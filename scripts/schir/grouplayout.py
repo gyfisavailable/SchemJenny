@@ -28,19 +28,31 @@ from typing import Any, Iterable
 from .geom import (
     PAD, abs_rect, body_bbox, est_cost, exit_dirs, manhattan, pin_bbox,
     point_seg_dist, rects_overlap, rotated_offsets, seg_hits_rect,
+    two_terminal_exits,
 )
 from .patterns import is_power, is_gnd, flag_rotation
+from .ir import Region
+from .twoterm import is_two_terminal, terminal_pins
 
-#: 连接脚之间的直线距离候选（沿伙伴出线方向）。
-GAP_STEPS = (20.0, 30.0, 40.0, 55.0, 70.0, 90.0, 120.0, 160.0, 210.0, 280.0)
+#: 连接脚之间的直线距离候选（沿伙伴出线方向）。最小 30：原 20 太挤。
+GAP_STEPS = (30.0, 40.0, 50.0, 65.0, 80.0, 100.0, 130.0, 165.0, 210.0, 280.0)
 #: L 形放置时的切向偏移候选。
 SIDE_STEPS = (15.0, 30.0, 45.0, 65.0, 90.0)
 ROTATIONS = (0.0, 90.0, 180.0, 270.0)
+#: 器件之间至少留出的净空（不要求相邻器件贴边）。
+COMPONENT_CLEARANCE = 16.0
+#: 不同二级分区（layout_groups）之间至少留出的净空——比同组内更宽，
+#: 宁可跨组走网名，也不让两个二级分区贴在一起看不清。
+GROUP_CLEARANCE = 30.0
 
 W_BEND = 100.0
 W_SIDE = 30.0
 W_LEN = 1.0
 W_CROSS = 400.0
+#: 两脚件朝向罚分：接电源的脚应朝上、接地的脚应朝下。
+#: 旗标跟随引脚出线方向旋转（旗标朝上/朝下由引脚决定），所以必须靠
+#: 器件旋转保证电源脚在上、地脚在下，否则旗标会被转 180° 倒画。
+W_POWER_DIR = 600.0
 #: 出线通道惩罚默认关闭：密集引脚场里几乎必然挡到几个脚，开了反而把器件推到更差的位置。
 #: 需要时按工程调大（每次按被挡脚数累加，总量封顶 W_CORRIDOR_CAP）。
 W_CORRIDOR = 0.0
@@ -58,6 +70,28 @@ MARGIN = 8.0
 
 def _perp(d: tuple[float, float]) -> tuple[tuple[float, float], tuple[float, float]]:
     return ((0.0, 1.0), (0.0, -1.0)) if d[0] != 0 else ((1.0, 0.0), (-1.0, 0.0))
+
+
+def power_pin_penalty(exits: dict[str, tuple[float, float]],
+                      pin_net: dict[tuple[str, str], str],
+                      ref: str, pin_numbers: Iterable[str]) -> float:
+    """两脚件的电源/地朝向罚分：电源脚应朝上、地脚应朝下。
+
+    ``exits`` 是当前旋转下每个引脚的出线方向。返回 0 表示朝向正确；
+    横向出线（做不成上下）记 1，方向反了记 3。
+    只对**两脚件**用（芯片多脚有固定脚位，不能为了上下电源去转整颗芯片）。
+    """
+    pen = 0.0
+    for num in pin_numbers:
+        net = pin_net.get((ref, str(num)))
+        if not net:
+            continue
+        ex, ey = exits.get(str(num), (0.0, 0.0))
+        if is_gnd(net):
+            pen += 0.0 if ey < -0.5 else (3.0 if ey > 0.5 else 1.0)
+        elif is_power(net):
+            pen += 0.0 if ey > 0.5 else (3.0 if ey < -0.5 else 1.0)
+    return pen
 
 
 def _neg(d: tuple[float, float]) -> tuple[float, float]:
@@ -106,11 +140,13 @@ class GroupLayout:
     def __init__(self, nets: dict[str, list[str]], region,
                  extra_rects: Iterable[tuple[float, float, float, float]] = (),
                  margin: float = MARGIN,
-                 gap_steps: tuple[float, ...] | None = None) -> None:
+                 gap_steps: tuple[float, ...] | None = None,
+                 group_of: dict[str, str] | None = None) -> None:
         self.nets = nets
         self.region = region
         self.margin = margin
         self.gap_steps = gap_steps or GAP_STEPS
+        self.group_of = group_of or {}
         self.inner = (region.x1 + margin, region.y1 + margin,
                       region.x2 - margin, region.y2 - margin)
         self.extra_rects = list(extra_rects)
@@ -132,7 +168,9 @@ class GroupLayout:
         if hit is None:
             hit = _Geom(
                 offs=rotated_offsets(comp.part, rotation, mirror),
-                exits=exit_dirs(comp.part, rotation, mirror),
+                # 只接入 2 个脚的器件（4 脚开关等）按两脚件轴线算出线方向
+                exits=two_terminal_exits(comp.part, rotation, mirror,
+                                         terminal_pins(comp, self.pin_net)),
                 bbox=pin_bbox(comp.part, rotation, mirror),
                 body=body_bbox(comp.part, rotation, mirror),
             )
@@ -232,11 +270,29 @@ class GroupLayout:
                main_pin: str) -> float:
         rect = abs_rect(geom.bbox, x, y)
         cost = W_BEND * bends + W_SIDE * side
+        if is_two_terminal(comp, self.pin_net):
+            # 两脚件朝向：电源脚朝上、地脚朝下，旗标沿出线方向放才不会倒画
+            # （判据看接入电路的脚：4 脚轻触开关只接两脚时也按两脚件处理）
+            cost += W_POWER_DIR * power_pin_penalty(
+                geom.exits, self.pin_net, comp.ref,
+                terminal_pins(comp, self.pin_net))
         if not self._inside(rect):
             cost += W_OUT
         if not self._anchor_inside(x, y):
             cost += W_OUT
-        for o in self._obstacle_rects({comp.ref}):
+        # 与已放置器件的碰撞检查：不同二级分区之间留 GROUP_CLEARANCE 的净空，
+        # 其余器件也留 COMPONENT_CLEARANCE——宁可跨组走网名，也别挤成一团。
+        g_self = self.group_of.get(comp.ref) or ""
+        for ref_o, pl in self.placed.items():
+            if ref_o == comp.ref:
+                continue
+            g_other = self.group_of.get(ref_o) or ""
+            if g_self and g_other and g_self != g_other:
+                if rects_overlap(rect, pl.rect, tol=-GROUP_CLEARANCE):
+                    cost += W_OVERLAP
+            elif rects_overlap(rect, pl.rect, tol=-COMPONENT_CLEARANCE):
+                cost += W_OVERLAP
+        for o in self.extra_rects:
             if rects_overlap(rect, o, tol=2.0):
                 cost += W_OVERLAP
         pins = {n: (x + ox, y + oy) for n, (ox, oy) in geom.offs.items()}
@@ -306,6 +362,148 @@ class GroupLayout:
         return cost
 
     # ------------------------------------------------------------------ 放置
+    def place_cluster(self, members: list) -> bool:
+        """把一组器件当**刚性整体**摆放：组内先按引脚对齐排好，再整体找位置。
+
+        之前二级分组的成员仍是逐个贪心：第一个成员占位后，后面的成员被挤到
+        别的组里（实测两个晶振电路互相插进对方缝隙、硬挤在一起）。这里先把
+        组内相对位置算好（锚点固定在原点，用沙箱按伙伴引脚对齐逐件摆），
+        再只对锚点枚举候选位置，整组平移并检查与已放置器件（含组间净空）
+        不冲突。无解时返回 False，由调用方退回逐件贪心。
+        """
+        if len(members) < 2:
+            return False
+        lead = max(members, key=lambda c: (len(c.part.pins), c.priority, c.ref))
+        saved = [(c, c.x, c.y, c.rotation, c.mirror, c.bbox) for c in members]
+        best = None
+        for rot in ROTATIONS:
+            for mirror in (False, True):
+                geom = self._geom(lead, rot, mirror)
+                partners = self._signal_partners(lead)
+                if not partners:
+                    continue
+                # 沙箱：局部相对排布（lead 固定原点）
+                sandbox_region = Region(
+                    id="__cluster__", page=self.region.page,
+                    x1=-4000.0, y1=-4000.0, x2=4000.0, y2=4000.0,
+                )
+                local = GroupLayout(
+                    self.nets, sandbox_region, gap_steps=self.gap_steps,
+                    group_of={c.ref: "__cluster__" for c in members},
+                )
+                local.place_fixed(lead, 0.0, 0.0, rot, mirror)
+                rest = [c for c in members if c is not lead]
+                ok = True
+                while rest:
+                    rest.sort(key=lambda c: (-len(local._signal_partners(c)),
+                                             -len(c.part.pins), c.ref))
+                    c = rest.pop(0)
+                    if not local.place(c):
+                        ok = False
+                        break
+                if not ok:
+                    continue
+                rel = {c.ref: (c.x, c.y, c.rotation, c.mirror) for c in members}
+
+                def _member_rect(c, mx, my):
+                    g = self._geom(c, rel[c.ref][2], rel[c.ref][3])
+                    return g, abs_rect(g.bbox, mx, my)
+
+                g_lead = geom
+                for bends, side, x, y, path, net in self._candidates(
+                        lead, geom, rot, mirror):
+                    main_pin = next(
+                        (n for n, (ox, oy) in geom.offs.items()
+                         if abs(x + ox - path[-1][0]) < 1e-6
+                         and abs(y + oy - path[-1][1]) < 1e-6),
+                        None)
+                    lead_cost = self._score(lead, geom, x, y, bends, side,
+                                            path, net, main_pin or "")
+                    lx0, ly0, _lr, _lm = rel[lead.ref]
+                    dx0, dy0 = x - lx0, y - ly0
+                    conflict = False
+                    extra = 0.0
+                    for c in members:
+                        mx, my = rel[c.ref][0] + dx0, rel[c.ref][1] + dy0
+                        g, rect = _member_rect(c, mx, my)
+                        if not self._inside(rect) or not self._anchor_inside(mx, my):
+                            conflict = True
+                            break
+                        g_self = "__cluster__"
+                        for ref_o, pl in self.placed.items():
+                            if ref_o in {m.ref for m in members}:
+                                continue
+                            g_other = self.group_of.get(ref_o) or ""
+                            clear = (GROUP_CLEARANCE if g_other
+                                     else COMPONENT_CLEARANCE)
+                            if rects_overlap(rect, pl.rect, tol=-clear):
+                                conflict = True
+                                break
+                        if conflict:
+                            break
+                        for o in self.extra_rects:
+                            if rects_overlap(rect, o, tol=2.0):
+                                conflict = True
+                                break
+                        if conflict:
+                            break
+                    if conflict:
+                        continue
+                    # 其它成员的连线长度估计（到已放置伙伴引脚）
+                    for c in members:
+                        mx, my = rel[c.ref][0] + dx0, rel[c.ref][1] + dy0
+                        g = self._geom(c, rel[c.ref][2], rel[c.ref][3])
+                        for pn in (p.number for p in c.part.pins):
+                            pnet = self.pin_net.get((c.ref, pn))
+                            if not pnet or is_power(pnet):
+                                continue
+                            if pn not in g.offs:
+                                continue
+                            px, py = mx + g.offs[pn][0], my + g.offs[pn][1]
+                            for item in self.nets.get(pnet, []):
+                                ref2, num2 = item.split(".", 1)
+                                if ref2 == c.ref:
+                                    continue
+                                pl2 = self.placed.get(ref2)
+                                if pl2 is None or num2 not in pl2.pins:
+                                    continue
+                                qx, qy = pl2.pins[num2]
+                                extra += W_LEN * (abs(px - qx) + abs(py - qy))
+                    key = (lead_cost + extra, bends, side, rot, mirror, x, y)
+                    if best is None or key < best[0]:
+                        best = (key, rot, mirror, rel, dx0, dy0, path, net, lead,
+                                geom, bends, side, main_pin or "")
+        if best is None:
+            # 还原（沙箱里已经改了成员的坐标/朝向）
+            for c, ox, oy, orot, omir, obbox in saved:
+                c.x, c.y, c.rotation, c.mirror, c.bbox = ox, oy, orot, omir, obbox
+            return False
+        (_key, rot, mirror, rel, dx0, dy0, path, net, lead_c, geom, bends,
+         side, main_pin) = best
+        for c in members:
+            lx, ly, lrot, lmir = rel[c.ref]
+            self._commit(c, lrot, lmir, lx + dx0, ly + dy0)
+        for a, b in zip(path, path[1:]):
+            self.segs.append((net, a, b))
+        return True
+
+    def _prefer_power_rotation(self, comp) -> float:
+        """两脚件选朝向：电源脚朝上、地脚朝下优先（其余保持原旋转）。
+
+        两脚件判据看接入电路的脚（多脚件只接两脚时同样适用）。
+        """
+        if not is_two_terminal(comp, self.pin_net):
+            return comp.rotation
+        pins = terminal_pins(comp, self.pin_net)
+        best = None
+        for rot in ROTATIONS:
+            g = self._geom(comp, rot, comp.mirror)
+            pen = power_pin_penalty(g.exits, self.pin_net, comp.ref, pins)
+            key = (pen, 0 if abs(rot - comp.rotation) < 1e-6 else 1, rot)
+            if best is None or key < best[0]:
+                best = (key, rot)
+        return best[1] if best else comp.rotation
+
     def place(self, comp) -> bool:
         """把 comp 放到与已放置器件连接最顺的位置。"""
         partners = self._signal_partners(comp)
@@ -356,7 +554,7 @@ class GroupLayout:
         return self._commit(comp, rot, mirror, x, y)
 
     def place_free_row(self, comps: list, center_x: float, top: float,
-                       gap: float = 28.0) -> list:
+                       gap: float = 40.0) -> list:
         """没有信号连接的器件（去耦、纯电源件）：排成一行，水平等距。
 
         两个边界问题必须处理，否则器件会落到分区外、写入层直接拒绝：
@@ -409,7 +607,8 @@ class GroupLayout:
                 y = row_top - g.bbox[3]
                 rect = abs_rect(g.bbox, x, y)
                 if not self._inside(rect) or not self._anchor_inside(x, y) or any(
-                        rects_overlap(rect, o, tol=2.0) for o in self._obstacle_rects({c.ref})):
+                        rects_overlap(rect, o, tol=-COMPONENT_CLEARANCE)
+                        for o in self._obstacle_rects({c.ref})):
                     # 纵向找空行；x 已被夹进分区，这里只需调 y
                     ok = False
                     for shift in range(1, 40):
@@ -417,7 +616,7 @@ class GroupLayout:
                             yy = y + sign * shift * 20.0
                             r2 = abs_rect(g.bbox, x, yy)
                             if self._inside(r2) and self._anchor_inside(x, yy) and not any(
-                                    rects_overlap(r2, o, tol=2.0)
+                                    rects_overlap(r2, o, tol=-COMPONENT_CLEARANCE)
                                     for o in self._obstacle_rects({c.ref})):
                                 y = yy
                                 ok = True
@@ -473,8 +672,9 @@ def _reserve_power_flags(gl: GroupLayout, anchor, flag_slots: list) -> None:
         net = gl.pin_net.get((anchor.ref, num))
         if not net or not is_power(net):
             continue
+        # 旗标跟随引脚出线方向（器件旋转负责让电源脚朝上、地脚朝下）
         dx, dy = pl.exits[num]
-        for dist in (14, 20, 26, 32, 40, 48, 56, 64, 72, 80):
+        for dist in (14, 20, 26, 32, 38):
             fx, fy = px + dx * dist, py + dy * dist
             rect = (fx - 12, fy - 12, fx + 12, fy + 12)
             if not (inner[0] <= rect[0] and rect[2] <= inner[2] and
@@ -539,14 +739,16 @@ def _place_headers(gl: GroupLayout, headers: list) -> None:
         y = min(max(y, region.y1), region.y2)
         rect = abs_rect(g.bbox, x, y)
         if not gl._inside(rect) or any(
-                rects_overlap(rect, o, tol=2.0) for o in gl._obstacle_rects({h.ref})):
+                rects_overlap(rect, o, tol=-COMPONENT_CLEARANCE)
+                for o in gl._obstacle_rects({h.ref})):
             placed = False
             for shift in range(1, 30):
                 for sign in (-1, 1):
                     yy = y + sign * shift * 20.0
                     r2 = abs_rect(g.bbox, x, yy)
                     if gl._inside(r2) and not any(
-                            rects_overlap(r2, o, tol=2.0) for o in gl._obstacle_rects({h.ref})):
+                            rects_overlap(r2, o, tol=-COMPONENT_CLEARANCE)
+                            for o in gl._obstacle_rects({h.ref})):
                         y = yy
                         placed = True
                         break
@@ -579,7 +781,14 @@ def layout_design(components: list, nets: dict[str, list[str]], region,
     groups = groups or []
     flag_slots = flag_slots if flag_slots is not None else []
     by_ref = {c.ref: c for c in components}
-    gl = GroupLayout(nets, region, gap_steps=gap_steps)
+    group_of: dict[str, str] = {}
+    for gi, g in enumerate(groups):
+        if not isinstance(g, dict):
+            continue
+        label = str(g.get("label") or g.get("name") or f"group{gi}")
+        for ref in (g.get("members") or []):
+            group_of[str(ref)] = label
+    gl = GroupLayout(nets, region, gap_steps=gap_steps, group_of=group_of)
 
     anchor = anchor or max(components, key=lambda c: (len(c.part.pins), c.ref))
     _place_anchor(gl, anchor)
@@ -609,6 +818,10 @@ def layout_design(components: list, nets: dict[str, list[str]], region,
     unplaced: list[str] = []
     free: list = []
     for members in ordered_groups:
+        # 二级分组成员先按「刚性整体」摆：组内相对位置先排好，再整体找位置。
+        # 放不下才退回逐个贪心（否则两个晶振电路会互相插进对方缝隙）。
+        if len(members) > 1 and gl.place_cluster(members):
+            continue
         remaining = list(members)
         while remaining:
             # 贪心：先放「与已放置集合共享信号脚最多」的器件
@@ -629,6 +842,14 @@ def layout_design(components: list, nets: dict[str, list[str]], region,
         chip = gl.placed[anchor.ref]
         row_top = chip.rect[1] - 40
         for c in free:
+            if is_two_terminal(c, gl.pin_net):
+                # 两脚去耦电容等：电源脚朝上、地脚朝下
+                # （旗标跟随出线方向才不倒画）；不再被下面的竖放循环覆盖
+                rot = gl._prefer_power_rotation(c)
+                if abs(rot - c.rotation) > 1e-6:
+                    c.rotation = rot
+                    c.bbox = gl._geom(c, rot, c.mirror).bbox
+                continue
             g = gl._geom(c, c.rotation, c.mirror)
             if g.bbox[3] - g.bbox[1] > (g.bbox[2] - g.bbox[0]):
                 # 竖放

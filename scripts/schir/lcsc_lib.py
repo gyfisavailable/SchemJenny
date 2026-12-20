@@ -78,7 +78,22 @@ def parse_symbol_doc(data_str: str):
 # ---------------------------------------------------------------------------
 
 
-def _attr_payload(part_id: str, a: list, z: int) -> dict:
+def _align_from_style(style: list | None) -> str:
+    """LCSC FONTSTYLE 末位 = 水平对齐：0=左，1=中，2=右。
+
+    EDA 原生符号的 Pin Number 是 ``RIGHT_BOTTOM``（文字从本体边缘向左伸，
+    压在引脚线上方）；早先这里对所有 ATTR 硬编码 ``LEFT_BOTTOM``，引脚编号
+    就从本体边缘向右伸进芯片本体，和 Pin Name 文字重叠（也压到旁边走线）。
+    """
+    if not style:
+        return "LEFT_BOTTOM"
+    last = style[-1]
+    h = {0: "LEFT", 1: "CENTER", 2: "RIGHT"}.get(last, "LEFT")
+    return f"{h}_BOTTOM"
+
+
+def _attr_payload(part_id: str, a: list, z: int,
+                 styles: dict[str, list] | None = None) -> dict:
     parent = str(a[2] or "") if len(a) > 2 else ""
     key = str(a[3]) if len(a) > 3 else ""
     val = a[4] if len(a) > 4 else ""
@@ -87,6 +102,8 @@ def _attr_payload(part_id: str, a: list, z: int) -> dict:
     x = a[7] if len(a) > 7 else None
     y = a[8] if len(a) > 8 else None
     rot = a[9] if len(a) > 9 else 0
+    style_id = str(a[10]) if len(a) > 10 else ""
+    align = _align_from_style((styles or {}).get(style_id))
     key = {"NAME": "Pin Name", "NUMBER": "Pin Number"}.get(key, key)
     return {
         "partId": part_id, "groupId": "", "locked": False, "zIndex": z,
@@ -95,7 +112,7 @@ def _attr_payload(part_id: str, a: list, z: int) -> dict:
         "x": x, "y": y, "rotation": rot or 0,
         "color": None, "fillColor": None, "fontFamily": None, "fontSize": None,
         "strikeout": False, "underline": False, "italic": False, "fontWeight": False,
-        "align": "LEFT_BOTTOM", "version": "2.0", "yAxisDirection": "up",
+        "align": align, "version": "2.0", "yAxisDirection": "up",
     }
 
 
@@ -185,6 +202,7 @@ def symbol_block_lines(bundle: dict, doc_uuid: str | None = None):
     """返回 (lines, doc_uuid, part_id)。"""
     sym = bundle.get("symbol") or {}
     arrs, part_id, bbox = parse_symbol_doc(sym.get("dataStr") or "")
+    styles = {str(a[1]): a for a in arrs if a[0] == "FONTSTYLE"}
     dev = bundle.get("device") or {}
     if not part_id:
         part_id = _fallback_part_id(dev)
@@ -221,7 +239,11 @@ def symbol_block_lines(bundle: dict, doc_uuid: str | None = None):
         seq += 1
         ident = str(a[1]) if len(a) > 1 else f"e{seq}"
         z = _zindex(ident, seq)
-        lines.append(_record(typ, nxt(), ident, conv(part_id, a, z)))
+        if typ == "ATTR":
+            payload = _attr_payload(part_id, a, z, styles)
+        else:
+            payload = conv(part_id, a, z)
+        lines.append(_record(typ, nxt(), ident, payload))
 
     meta = {
         "title": str(dev.get("display_title") or dev.get("title") or ""),

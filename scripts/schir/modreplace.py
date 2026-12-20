@@ -401,34 +401,7 @@ def replace_module(project: Project, spec: dict, cards_dir: str,
             if o.get("op") == "add_component":
                 o["_region_cleared_before"] = True
 
-        # 5) 单引脚端口网：补网名短线 / 旗标
-        flag_nets = {f.value for f in ir.flags}
-        new_refs = {c.ref for c in dplan.components}
-        nets_spec = design_spec.get("nets") or {}
-        for net, pins in nets_spec.items():
-            inside = [str(x) for x in (pins or [])
-                      if str(x).split(".")[0] in new_refs]
-            if len(inside) != 1:
-                continue
-            ref, num = inside[0].split(".", 1)
-            comp = next(c for c in dplan.components if c.ref == ref)
-            try:
-                x, y = _pin_abs(comp, num)
-            except (IndexError, StopIteration, AttributeError):
-                continue
-            dx, dy = _pin_dir(comp, num)
-            bx, by = x + dx * STUB, y + dy * STUB
-            if net in flag_nets:
-                # 电源网：引线（不带网名，靠旗标给网名）+ 旗标
-                ops.append({"op": "add_wire", "points": [[x, y], [bx, by]],
-                            "net": ""})
-                ops.append({"op": "add_flag", "template": net, "net": net,
-                            "x": bx, "y": by,
-                            "rotation": flag_rotation(net, dx, dy)})
-            else:
-                ops.append({"op": "add_wire",
-                            "points": [[x, y], [bx, by]], "net": net})
-
+        # 5) 单引脚端口网的 stub/旗标：build_design_plan 已在 ops 里生成（含 design 路线）
         for o in ops:
             if isinstance(o, dict) and o.get("region"):
                 o["region"] = res.region

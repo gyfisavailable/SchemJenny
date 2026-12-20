@@ -257,6 +257,9 @@ def main() -> int:
         return 2
 
     project = Project.open(args.project)
+    # 多板工程：按 spec 的目标页收窄到同一块板，避免别的板上同号器件（U4）被当成模板
+    if spec.get("page") and hasattr(project, "for_page"):
+        project = project.for_page(str(spec["page"]))
     uses_library = any(
         isinstance(c, dict) and (c.get("library") or {}).get("source") == "library"
         for c in spec.get("components", [])
@@ -290,6 +293,7 @@ def main() -> int:
                 "edit_spec": design.edit_spec,
                 "warnings": design.warnings,
                 "errors": design.errors,
+                "partition_issues": design.partition_issues,
             }, fh, ensure_ascii=False, indent=2)
             fh.write("\n")
         print(f"设计计划：{os.path.abspath(args.json)}")
@@ -324,7 +328,10 @@ def main() -> int:
         print(f"\n仅布局完成：{len(design.components)} 个器件已摆放，未布线。")
         return 0
 
-    net_errors = verify_design(Project.open(args.project), design.expected_nets)
+    _verify_proj = Project.open(args.project)
+    if design.page and hasattr(_verify_proj, "for_page"):
+        _verify_proj = _verify_proj.for_page(design.page)
+    net_errors = verify_design(_verify_proj, design.expected_nets)
     if net_errors:
         print("\n网表校验失败，已尝试回滚：", file=sys.stderr)
         for err in net_errors:

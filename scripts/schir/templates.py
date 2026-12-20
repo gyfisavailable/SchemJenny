@@ -30,12 +30,22 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
-from .geom import abs_rect, body_bbox, exit_dirs, pin_bbox, rects_overlap, rotated_offsets
+from .geom import (abs_rect, body_bbox, exit_dirs, pin_bbox, rects_overlap,
+                   rotated_offsets, two_terminal_exits)
 from .patterns import is_power
+from .twoterm import _pin_nets, is_two_terminal, terminal_pins
+
+
+def _exits(comp, rot: float, mirror: bool,
+           pin_net: dict[tuple[str, str], str]) -> dict[str, tuple[float, float]]:
+    """器件出线方向：只接入 2 个脚时按两脚件轴线算（4 脚开关只用 1/2 脚）。"""
+    return two_terminal_exits(comp.part, rot, mirror,
+                              terminal_pins(comp, pin_net))
 
 MARGIN = 8.0
-#: 组与组之间的最小间隙。
-GAP = 30.0
+#: 组与组之间的最小间隙。二级分区之间要留得宽一点（原 30 太挤，
+#: 两个分区贴在一起读不清）；放不下时跨组连接改用网名标签。
+GAP = 60.0
 #: 组间拼装的扫描步长（10 mil 网格的整数倍，保证坐标可读）。
 GRID = 20.0
 #: 与 design.MARGIN 保持一致的分区边距。
@@ -694,7 +704,7 @@ def _score_orientation(comp, rot: float, mirror: bool, slot_xy: tuple[float, flo
     """打分：aim 满足度 > 与已放置伙伴同轴 > 距离近。"""
     offs = rotated_offsets(comp.part, rot, mirror)
     box = pin_bbox(comp.part, rot, mirror)
-    exits = exit_dirs(comp.part, rot, mirror)
+    exits = _exits(comp, rot, mirror, pin_net)
     cx = (box[0] + box[2]) / 2.0
     cy = (box[1] + box[3]) / 2.0
     pos = {num: (slot_xy[0] + ox - cx, slot_xy[1] + oy - cy) for num, (ox, oy) in offs.items()}
@@ -725,9 +735,12 @@ def _score_orientation(comp, rot: float, mirror: bool, slot_xy: tuple[float, flo
     # 多脚件（排针 / Type-C …）：引脚多的一侧应朝内——朝已放置伙伴的
     # 分布中心（还没有伙伴时取模板原点）。没有显式 aim 时才启用，
     # 有 aim 的槽位方向已由模板指定。
+    # 判据看**接入电路的脚**：4 脚轻触开关只接两脚时按两脚件处理，不算多脚件。
     inward = 0.0
-    if len(comp.part.pins) >= 4 and not aim:
-        cnt = Counter((round(v[0], 3), round(v[1], 3)) for v in exits.values())
+    attached = terminal_pins(comp, pin_net)
+    if len(attached) >= 4 and not aim:
+        cnt = Counter((round(exits[n][0], 3), round(exits[n][1], 3))
+                      for n in attached if n in exits)
         if cnt:
             side = cnt.most_common(1)[0][0]
             pts = [p for v in placed_pins.values() for p in v]
@@ -1313,13 +1326,15 @@ def _infer_signal_endpoints(comps: list[Any],
     """
     ends: list[tuple[str, ...]] = []
     for comp in comps:
-        nets = []
-        for pin in comp.part.pins:
-            net = pin_net.get((comp.ref, pin.number))
-            if not net:
-                return None
-            nets.append(net)
-        ends.append(tuple(nets))
+        # 只看真正接入电路的脚：多脚但只接两脚的器件（4 脚轻触开关）也按两脚件
+        pins = terminal_pins(comp, pin_net)
+        if len(pins) != 2:
+            return None
+        a = pin_net.get((comp.ref, pins[0]))
+        b = pin_net.get((comp.ref, pins[1]))
+        if not a or not b or a == b:
+            return None
+        ends.append((a, b))
 
     all_nets = {n for pair in ends for n in pair}
     gnd = sorted(n for n in all_nets if _role_of(n) == "gnd")
@@ -1490,11 +1505,14 @@ def _layout_series_parallel(ctx: SolveContext) -> Fragment:
         raise TemplateError(
             f"模板 {tpl.name} 用 series_parallel 布局，至少需要 2 个器件，当前 {len(comps)} 个"
         )
-    odd = [c.ref for c in comps if len(c.part.pins) != 2]
+    # 两端口判据：电气上只接在 2 个网上（允许 4 脚轻触开关这类多脚但只有两端
+    # 接网的器件；四脚无源晶振有 2 电极 + 2 外壳地 = 3 网，仍会被拒绝，它另有模板）。
+    odd = [c.ref for c in comps if _pin_nets(c, nets) is None]
     if odd:
         raise TemplateError(
-            "series_parallel 布局只接受两脚器件（串并联是对两端口网络的定义）；"
-            f"以下器件脚数不为 2：{'、'.join(odd)}"
+            "series_parallel 布局只接受两脚器件（电气上只接在 2 个网上的两端口器件；"
+            "四脚开关若只接 NRST/GND 也算）；"
+            f"以下器件不是两端口：{'、'.join(odd)}"
         )
 
     # 模板可以显式指定源/汇；没给就按惯例推断（非 GND 电源网 → GND）。
@@ -1583,7 +1601,7 @@ def _layout_series_parallel(ctx: SolveContext) -> Fragment:
 
         def extra(rot: float, mirror: bool, comp=comp,
                   in_net=in_net, out_net=out_net) -> float:
-            exits = exit_dirs(comp.part, rot, mirror)
+            exits = _exits(comp, rot, mirror, pin_net)
             bonus = 0.0
             for num, direction in exits.items():
                 net = pin_net.get((comp.ref, num))
@@ -1903,27 +1921,30 @@ def _detect_bridge(comps: list[Any],
         raise TemplateError(
             f"四臂桥需要 5 个器件（4 个臂 + 1 个横臂），当前 {len(refs)} 个：{'、'.join(refs)}"
         )
-    odd = [c.ref for c in comps if len(c.part.pins) != 2]
-    if odd:
-        raise TemplateError(
-            f"四臂桥的每个器件都必须是两脚件；以下器件脚数不为 2：{'、'.join(odd)}"
-        )
-
     ends: dict[str, tuple[str, str]] = {}
     net_pins: dict[str, list[tuple[str, str]]] = {}
+    odd: list[str] = []
     for comp in comps:
         nets = []
         for pin in comp.part.pins:
             net = _net_of_pin(pin_net, comp.ref, pin.number, groups)
             if not net:
-                raise TemplateError(
-                    f"{comp.ref}.{pin.number} 没有接网络；四臂桥要求每个脚都接入网表"
-                )
+                # 悬空脚忽略：多脚件只接两脚时按两脚件处理（4 脚轻触开关等）
+                continue
             nets.append(net)
             net_pins.setdefault(net, []).append((comp.ref, pin.number))
+        if len(nets) != 2:
+            odd.append(f"{comp.ref}({len(nets)}脚)")
+            continue
         if nets[0] == nets[1]:
             raise TemplateError(f"{comp.ref} 的两个脚被短接在同一个网上（{nets[0]}）")
         ends[comp.ref] = (nets[0], nets[1])
+    if odd:
+        raise TemplateError(
+            "四臂桥的每个器件都必须是两脚件（接入电路的脚恰为 2 个；"
+            "多脚件只接两脚时也算）；"
+            f"以下器件脚数不为 2：{'、'.join(odd)}"
+        )
 
     mids = sorted(n for n, ps in net_pins.items() if len(ps) == 3)
     if len(mids) != 2:
@@ -1985,7 +2006,7 @@ def _detect_bridge(comps: list[Any],
 def _pin_dir_of_net(comp, rot: float, mirror: bool, net: str,
                     pin_net: dict[tuple[str, str], str]) -> tuple[float, float] | None:
     """该器件在给定朝向下，接 ``net`` 那个脚的出线方向。"""
-    exits = exit_dirs(comp.part, rot, mirror)
+    exits = _exits(comp, rot, mirror, pin_net)
     for pin in comp.part.pins:
         if pin_net.get((comp.ref, pin.number)) == net:
             return exits.get(pin.number)
@@ -2029,12 +2050,18 @@ def _pin_abs_of_net(comp, net: str, pin_net: dict[tuple[str, str], str]
     raise TemplateError(f"{comp.ref} 上没有接 {net} 的引脚")
 
 
-def _pin_span(comp, rot: float, mirror: bool) -> tuple[float, float]:
-    """两脚件在两个轴上的引脚间距。"""
-    offs = list(rotated_offsets(comp.part, rot, mirror).values())
-    if len(offs) != 2:
+def _pin_span(comp, rot: float, mirror: bool,
+              pins: list[str] | None = None) -> tuple[float, float]:
+    """两脚件在两个轴上的引脚间距。
+
+    ``pins`` 给定时只看这些脚（多脚件只接两脚时按两脚件处理，悬空脚不参与）。
+    """
+    offs = rotated_offsets(comp.part, rot, mirror)
+    keys = list(pins) if pins is not None else list(offs)
+    pts = [offs[k] for k in keys if k in offs]
+    if len(pts) != 2:
         return (0.0, 0.0)
-    (ax, ay), (bx, by) = offs
+    (ax, ay), (bx, by) = pts
     return (abs(bx - ax), abs(by - ay))
 
 
@@ -2074,7 +2101,8 @@ def _layout_bridge_4arm(ctx: SolveContext) -> Fragment:
 
     # ---- 1) 朝向：横臂水平，四臂竖直且中点脚朝内
     cross_rot, cross_mirror = _orient_toward(cross_comp, shape.mid_a, (-1.0, 0.0), pin_net)
-    cross_span_x, _ = _pin_span(cross_comp, cross_rot, cross_mirror)
+    cross_span_x, _ = _pin_span(cross_comp, cross_rot, cross_mirror,
+                                terminal_pins(cross_comp, pin_net))
 
     up_dir, down_dir = (0.0, 1.0), (0.0, -1.0)
     orients: dict[str, tuple[float, bool]] = {shape.cross: (cross_rot, cross_mirror)}
@@ -3200,18 +3228,18 @@ def _detect_active_osc(comps: list[Any],
 
     def net_touches_cap_to_gnd(net: str) -> bool:
         for c in others:
-            if len(c.part.pins) != 2:
+            if not is_two_terminal(c, pin_net):
                 continue
-            nets = [_osc_net(c, p.number, pin_net) for p in c.part.pins]
+            nets = [_osc_net(c, p, pin_net) for p in terminal_pins(c, pin_net)]
             if net in nets and any(_role_of(n) == "gnd" for n in nets if n):
                 return True
         return False
 
     def net_leads_to_series(net: str) -> bool:
         for c in others:
-            if len(c.part.pins) != 2:
+            if not is_two_terminal(c, pin_net):
                 continue
-            nets = [_osc_net(c, p.number, pin_net) for p in c.part.pins]
+            nets = [_osc_net(c, p, pin_net) for p in terminal_pins(c, pin_net)]
             if net in nets and any(n and net not in (n,) for n in nets):
                 return True
         return False
@@ -3430,7 +3458,7 @@ def _layout_osc_4pin_active(ctx: SolveContext) -> Fragment:
     # 它和 VCC 脚之间是一条水平短线。若让电容横放，GND 会甩到最外侧，
     # 与「电源在上、GND 在下」的阅读习惯相反。
     cap = next((c for c in others
-                if len(c.part.pins) == 2
+                if is_two_terminal(c, pin_net)
                 and any(pin_net.get((c.ref, p.number)) == shape.vcc
                         for p in c.part.pins)), None)
     if cap is not None:
@@ -3455,7 +3483,7 @@ def _layout_osc_4pin_active(ctx: SolveContext) -> Fragment:
 
     # ---- 源端匹配电阻（可选）：横放在 OUT 脚外侧，与 OUT 脚同高
     res = next((c for c in others
-                if len(c.part.pins) == 2 and c is not cap
+                if is_two_terminal(c, pin_net) and c is not cap
                 and any(pin_net.get((c.ref, p.number)) == shape.out
                         for p in c.part.pins)), None)
     if res is not None and shape.out:
