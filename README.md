@@ -292,7 +292,6 @@ scripts/
   schcopy.py                 跨工程“抄电路” CLI（默认 dry-run）
   schpartition.py            分区规范校验 CLI（只读）
   schdesign.py               网表驱动设计 CLI（默认 dry-run）
-  schsemantic.py             语义 IR + 布局意图 CLI（只读）
   schlib.py                  设计阶段库解析（lcsc/query → resolved）
   schplace.py                放置 CLI（消费 resolved，EDA API）
   schir/                     解析、IR、网表、语义、规则、知识卡、修正、编辑、设计
@@ -303,7 +302,6 @@ references/
   fix-workflow.md            受控修正、写入语义与回滚
   edit-workflow.md           区域化编辑 spec、操作与限制
   design-workflow.md         网表驱动设计 spec、布局/连线与复验
-  semantic-layer.md          电路语义层、布局意图与审核器
   library-placement.md       从 EDA 综合库搜索/放置器件
   copy-workflow.md           跨工程“抄电路” spec、导入规则与复验
   partition-guide.md         分区规范：一级/二级分区规则、命名、阈值与规则速查

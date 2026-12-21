@@ -553,29 +553,6 @@ python "<skill-dir>/scripts/schdesign.py" "<工程.eprj3>" --templates
 
 详见 `references/layout-templates.md`。
 
-## 工作流 G：电路语义层原型（只读）
-
-老师建议的第二阶段核心是“先理解电路，再规划布局”。当前原型：
-
-```bash
-python "<skill-dir>/scripts/schsemantic.py" "<工程.eprj3>" \
-  --page Schematic1/P5 --partition "MCU Test" --outdir probe/semantic
-```
-
-输出：
-
-- `semantic.json`：元件角色、功能模块、分区归属、模块连接；
-- `layout_intent.json`：模块相对位置、关键器件关系、硬/软约束。
-
-特点：
-
-- 只读，不写 EDA 文件；
-- 不输出绝对坐标，只输出 `left/right/below/near/edge` 等相对关系；
-- 模块识别先由规则/模式完成，AI 只负责歧义确认；
-- 低置信度结果保留 `confidence/evidence`，不强行套模板。
-
-详细 schema、审核器和后续路线见 `references/semantic-layer.md`。
-
 ## 工作流 H：设计阶段选型，放置阶段消费
 
 器件搜索属于**电路设计/网表阶段**，不属于放置阶段。
@@ -713,7 +690,6 @@ scripts/
   schcopy.py                跨工程“抄电路” CLI（默认 dry-run）
   schpartition.py           分区规范校验 CLI（只读）
   schdesign.py              网表驱动设计 CLI（默认 dry-run）
-  schsemantic.py            语义 IR + 布局意图 CLI（只读）
   schlib.py                 设计阶段库解析（lcsc/query → resolved）
   schplace.py               放置 CLI（消费 resolved，EDA API）
   schir/
