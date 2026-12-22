@@ -47,6 +47,38 @@ python scripts/schcopy.py <工程.eprj3> --spec copy.json --apply --yes
 
 `schcopy.py` 负责：新建目标页 → 拷内嵌符号/封装文档 → 位号避让重排 → 改值/删器件/去网络短接符/改网名 → 目标页删旧件、改网名、按引脚改网 → 写后连通性分组复验。spec 写法与规则见 `references/copy-workflow.md`。
 
+## 测试案例
+
+以下截图均来自实际测试工程（在立创EDA专业版中打开的效果），点击图片可看原图。
+
+### 原理图重建案例
+
+`stm32f103c8t6_aig_copy` 测试工程里的三页，由 `layout_mode: rebuild` 的网表驱动设计 spec 生成（分区重建流程：清空分区 → 模板/槽位摆放 → 混合布线 → 网表复验）：
+
+| STM32F103C8T6 最小系统板（P1） | ADS1256 采集模块（test3） | USB 2.0 拓展坞（test2） |
+|---|---|---|
+| [<img src="assets/cases/rebuild-stm32f103-minimal.png" width="280" alt="STM32F103C8T6 最小系统板">](assets/cases/rebuild-stm32f103-minimal.png) | [<img src="assets/cases/rebuild-ads1256.png" width="280" alt="ADS1256 采集模块">](assets/cases/rebuild-ads1256.png) | [<img src="assets/cases/rebuild-usb2-hub.png" width="280" alt="USB 2.0 拓展坞">](assets/cases/rebuild-usb2-hub.png) |
+| LDO、8MHz 晶振、复位、LED、去耦与排针 | 24 位 ADC、基准源、LDO、晶振与 33Ω 输入串阻 | SL2.1A 四口 Hub、12MHz 晶振、4 路 USB-A 与 Type-C 接口 |
+
+### 跨工程“抄电路”案例：ZYNQ 7020 + AD9361 SDR 开发板
+
+以 `基于zynq7010-7020的最小系统_copy` 为基础，把 `AD9361+高云FPGASDR无线通信系统_copy` 里的 AD9361 电路（主电路、RF 前端、电源）导入并改接到 ZYNQ Bank 35，做成 SDR 开发板。**原理图电路不是本 Skill 绘制的**，而是从这两个开源工程已有的电路搬运、改造而来；Skill 负责页面导入、位号避让、网名重映射、删件、按引脚改接与写后连通性复验。
+
+| 合并后的 BANK34/35 页 | AD9361 数字接口特写（U79） |
+|---|---|
+| [<img src="assets/cases/merge-sdr-bank3435.png" width="430" alt="合并后的 BANK34/35 页">](assets/cases/merge-sdr-bank3435.png) | [<img src="assets/cases/merge-sdr-ad9361-interface.png" width="430" alt="AD9361 数字接口特写">](assets/cases/merge-sdr-ad9361-interface.png) |
+| Bank 35 引脚改接 AD9361 接口（`P0_TX_Dx`、`P1_RX_Dx`、`DATA_CLK_P`、`FB_CLK_P`、`RX_FRAME_P`、`TX_FRAME_P`、`FPGA_*` 等），摄像头排母保留 | SPI/控制信号经 0Ω 电阻引出；`FB_CLK_N`、`TX_FRAME_N` 按 CMOS 模式经 0Ω 接地 |
+
+| AD9361 主电路页（p8） | AD9361_RF 页（p9） |
+|---|---|
+| [<img src="assets/cases/merge-sdr-ad9361-main.png" width="430" alt="AD9361 主电路页">](assets/cases/merge-sdr-ad9361-main.png) | [<img src="assets/cases/merge-sdr-ad9361-rf.png" width="430" alt="AD9361_RF 页">](assets/cases/merge-sdr-ad9361-rf.png) |
+| AD9363ABCZ、40MHz 晶振、去耦电容阵列、0Ω 控制/SPI 电阻 | RX1/RX2 输入、TX1/TX2 输出巴伦与匹配网络、TX Monitor、SMA（RF2–RF7） |
+
+| AD9361_POWER 页（p10） | 合并规模与校验 |
+|---|---|
+| [<img src="assets/cases/merge-sdr-ad9361-power.png" width="430" alt="AD9361_POWER 页">](assets/cases/merge-sdr-ad9361-power.png) | 删除目标板 PL 排针 `U29`、`HDR1`；新增 3 页共 131 个器件，位号避让重排 120 个，`VCCO_35` 改接 `1V8`<br><br>全工程 524 个器件、326 个有名网、0 个网络冲突；`schcopy` 写后连通性分组复验通过 |
+| 1V8 6A（MP2236GJ-Z）、1V3_A / 1V3_B 1.2A（ADP1755）、3V3 800mA（ME6217）与 PowerGood 指示 | |
+
 ## 分层与结果口径
 
 | 层 | 回答的问题 | 依据 | 结论 |
@@ -357,6 +389,8 @@ references/
   circuit-import.md          外部电路识别结果导入接口
   library-placement.md       从 EDA 综合库搜索/放置器件
   copy-workflow.md           跨工程“抄电路” spec、导入规则与复验
+assets/
+  cases/                     README 测试案例截图（原理图重建 / 跨工程抄电路）
 ```
 
 ## 设计取舍
