@@ -53,7 +53,7 @@ def main() -> int:
     ap.add_argument("project", help="工程索引 .eprj3")
     ap.add_argument("--spec", required=True, help="替换 spec JSON（design.json 同款 + module）")
     ap.add_argument("--cards", default=os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "scripts", "schir", "cards"))
+        os.path.dirname(os.path.abspath(__file__)), "schir", "cards"))
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--json", help="把结果写为 JSON")

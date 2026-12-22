@@ -174,21 +174,31 @@ def _coerce_card(data: dict[str, Any], path: str = "") -> DeviceCard:
 
 
 def load_cards(directory: str) -> list[DeviceCard]:
+    """加载知识卡。``directory`` 可以是目录，也可以是单个 JSON 文件。
+
+    目录中的每个 ``*.json`` 可以是单张卡对象，也可以是卡对象数组；文件本身
+    也可以直接指向一个合并后的数组文件（Agensi 打包把 61 张卡合并成
+    ``cards/all.json``，避免超过平台的单次上传文件数限制）。
+    """
     cards: list[DeviceCard] = []
-    if not os.path.isdir(directory):
+    if os.path.isfile(directory):
+        paths = [directory]
+    elif os.path.isdir(directory):
+        paths = [os.path.join(directory, fn) for fn in sorted(os.listdir(directory))
+                 if fn.lower().endswith(".json")]
+    else:
         return cards
-    for fn in sorted(os.listdir(directory)):
-        if not fn.lower().endswith(".json"):
-            continue
-        path = os.path.join(directory, fn)
+    for path in paths:
         try:
             with open(path, encoding="utf-8") as fh:
                 data = json.load(fh)
         except (OSError, json.JSONDecodeError):
             continue
-        if not isinstance(data, dict) or not data.get("part"):
-            continue
-        cards.append(_coerce_card(data, path))
+        items = data if isinstance(data, list) else [data]
+        for item in items:
+            if not isinstance(item, dict) or not item.get("part"):
+                continue
+            cards.append(_coerce_card(item, path))
     return cards
 
 

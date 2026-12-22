@@ -1,13 +1,53 @@
 # SchemJenny
 
-> 面向立创EDA专业版（LCEDA Pro）的原理图**体检 + 受控修正 + 区域化编辑 + 网表驱动设计** Skill。
+> 面向立创EDA专业版（LCEDA Pro）的原理图 **检查 · 修改 · 重建 · 搬运** Skill。
 > 看得懂、查得出、改得准、证得清：先找问题，只改该改的，再证明其余没被动过。
 
-SchemJenny 是一个可直接安装的 Agent Skill。它解析 `.eprj3` 工程，从文件重建网表，按三层规则检查原理图，并支持“AI 审查包 + 锚点校验”的语义审查闭环，以及默认 dry-run、带备份和回滚的受控修正与区域化编辑。
+SchemJenny 是一个可直接安装的 Agent Skill。它解析 `.eprj3` 工程文件，从图元重建网表，把“检查、修改、重建、搬运”都做成可复验的脚本流程：体检只读；写入默认 dry-run，只有显式 `--apply --yes` 才落盘，并带备份、写后复验和失败自动回滚。
 
-体检只读；修正和编辑只有显式 `--apply --yes` 才写入。
+## 解决的三类问题
 
-## 能查什么
+### 1. 原理图连得对不对：连通性检查 + 语义审查
+
+| 命令 | 作用 |
+|---|---|
+| `schcheck.py` | 体检主入口：L0 结构（几何 + 从文件重建的网表）、L1 电气常识、L2 器件契约 |
+| `schchip.py` | 多板工程按板过滤、多单元大器件（ZYNQ bank 等）同一颗芯片校验、悬空脚设计意图豁免 |
+| `schmodule.py` | 导出/校验一级分区的模块接口契约（边界网、内外引脚、对端模块） |
+
+- L0：10mil 假连接、引脚落在导线中段、悬空引脚、死路导线、网络冲突、电源短路、重复位号、NC 脚误接。
+- L1：去耦电容、I2C 上拉、RESET/BOOT、LED 限流、电源是否有源、控制脚被常拉死。
+- L2：按芯片手册整理的知识卡检查 `SHDN`、`EN`、`NRST`、`BOOT0`、`VOUT` 电容、分压档位等器件契约。
+- AI 语义审查：导出有界、词汇受控的审查包 `packet.json`，AI 结论必须带锚点，编造内容被拦截。
+
+### 2. 改自己的板子：模块化电路重建 + 在原图上修改
+
+| 命令 | 场景 |
+|---|---|
+| `schpatch.py` | 已有原理图上按需小改：改值/改属性/改网名、增删元件、断脚/改接，带差量校验（证明只改了该改的） |
+| `schemedit.py` | 指定功能分区内放元件、连线、加文字、新建分区 |
+| `schreplace.py` | 通用模块替换（接口保持型）：给新网表，在模块区域内复用布局/布线重建 |
+| `schrebuild.py` | 一级分区重建：自动找更宽松位置，本页放不下自动新建图页 |
+| `schdesign.py` | 网表驱动设计：AI 只给器件+网络，脚本按模板/槽位摆放、混合布线、网表复验 |
+| `schfix.py` | 受控修正：对高置信问题生成修正计划（控制脚极性接反、去耦容值不足），写后复验 |
+| `schpartition.py` | 分区规范校验：一级分区框 / `design.json` 的二级分组 |
+| `schpage.py` · `schpart.py` | 新建图页并画分区框 · 无框时自动推断一级分区 |
+
+分区规范（一级功能块、二级 `layout_groups` 模板）见 `references/partition-guide.md`。
+
+### 3. 从已有工程搬运电路：抄电路
+
+把参考工程里现成的页（电源、射频前端、接口、MCU 核心……）整页导进目标工程，并在搬的过程中按目标板改造：
+
+```bash
+# 先用 dry-run 看计划，再 --apply --yes 写入
+python scripts/schcopy.py <工程.eprj3> --spec copy.json
+python scripts/schcopy.py <工程.eprj3> --spec copy.json --apply --yes
+```
+
+`schcopy.py` 负责：新建目标页 → 拷内嵌符号/封装文档 → 位号避让重排 → 改值/删器件/去网络短接符/改网名 → 目标页删旧件、改网名、按引脚改网 → 写后连通性分组复验。spec 写法与规则见 `references/copy-workflow.md`。
+
+## 分层与结果口径
 
 | 层 | 回答的问题 | 依据 | 结论 |
 |---|---|---|---|
@@ -20,17 +60,6 @@ SchemJenny 是一个可直接安装的 Agent Skill。它解析 `.eprj3` 工程�
 | 受控修正 | 能不能安全地改 | 追加式覆盖 + 写后复验 | 目标问题消失且不新增 |
 | 区域化编辑 | 能不能在指定功能块内新建设计 | 区域约束 + 追加图元 + 结构复验 | 新图元落在区域内 |
 | 网表驱动设计 | AI 只给器件/网络，能不能自动画 | 布局/连线脚本 + 网表复验 | 电气连接与期望一致 |
-
-典型能力：
-
-- 发现 10mil 假连接、引脚落在导线中段、悬空引脚、死路导线。
-- 发现网络冲突、电源短路、重复位号、NC 脚被误接。
-- 检查去耦电容、I2C 上拉、RESET/BOOT、LED 限流、电源是否有源。
-- 按芯片手册检查 `SHDN`、`EN`、`NRST`、`BOOT0`、`VOUT` 电容、分压档位等器件契约。
-- 读取原理图里的 RECT 功能分区框，用框内 TEXT 作标签，按区域归组器件。
-- 在指定功能分区内放置元件、放导线、加文字，或新建一个功能分区做新设计。
-- 让 AI 只读结构化审查包，结论必须锚定真实位号/网名，编造内容会被拦截。
-- 对高置信问题生成修正计划；写入后复验，新增 error/warning 自动回滚。
 
 ## 安装
 
@@ -77,6 +106,10 @@ python scripts/schemedit.py <工程.eprj3> --spec edit.json
 # 执行编辑
 python scripts/schemedit.py <工程.eprj3> --spec edit.json --apply --yes
 
+# 已有原理图按需修改：改值/改属性/改网名/增删元件/断脚改接 + 差量校验
+python scripts/schpatch.py <工程.eprj3> --spec patch.json
+python scripts/schpatch.py <工程.eprj3> --spec patch.json --apply --yes
+
 # 现有页放不下：新建图页并画第一个分区框
 # 12 脚 → S；21–50 脚 → M；>50 脚 → L
 python scripts/schpage.py <工程.eprj3> \
@@ -86,6 +119,14 @@ python scripts/schpage.py <工程.eprj3> \
 python scripts/schdesign.py <工程.eprj3> --spec design.json
 python scripts/schdesign.py <工程.eprj3> --spec design.json --layout-only --apply --yes
 python scripts/schdesign.py <工程.eprj3> --spec design.json --apply --yes
+
+# 通用模块替换：接口保持型，给新网表在模块区域内复用布局/布线重建
+python scripts/schreplace.py <工程.eprj3> --spec replace.json
+python scripts/schreplace.py <工程.eprj3> --spec replace.json --apply --yes
+
+# 分区重建：自动找更宽松位置，本页放不下自动新建图页
+python scripts/schrebuild.py <工程.eprj3> --page Schematic1/P1 --region "<分区标签>"
+python scripts/schrebuild.py <工程.eprj3> --page Schematic1/P1 --region "<分区标签>" --apply --yes
 
 # 跨工程“抄电路”：把参考工程的图页整页导入，位号避让/去短接符/改网名/删旧件
 python scripts/schcopy.py <工程.eprj3> --spec copy.json
@@ -270,8 +311,8 @@ python scripts/schcheck.py <工程.eprj3> --list-missing
 
 - 只支持立创EDA专业版 `.eprj3` 工程，不支持 Altium / KiCad。
 - 体检只读；修正和编辑必须显式 `--apply --yes`，默认 dry-run。
-- 修正只覆盖当前已实现的两类操作；编辑只支持克隆已有元件、放线、文字、新建分区。
-- 编辑不支持移动/删除已有元件、自动布线、斜线导线、从零创建符号/封装、跨分区自动连线。
+- 受控修正（`schfix`）只覆盖已实现的两类操作；`schemedit` 只支持克隆已有元件、放线、文字、新建分区；已有电路上的增删/改值/改接用 `schpatch`；整块重排用 `schreplace` / `schrebuild` / `schdesign`。
+- 编辑不支持自动布线、斜线导线、从零创建符号/封装、跨分区自动连线；`schpatch` 的改接只做「短引线 + 网名/旗标」，不绕障布线。
 - 网表驱动设计 v2 是 wire-first 混合布线：三脚以上信号网优先 trunk/生成树，仍走不通时才退回网名标签；多候选只在「连接脚间距」一个维度展开，交叉仍可能出现。
 - 新页支持分区框、文字、跨页克隆元件和电源旗标。
 - 只做原理图，不做 PCB、SI/PI、热设计或 EMC 仿真。
@@ -286,25 +327,36 @@ README.md                    安装与简介
 LICENSE                      MIT
 scripts/
   schcheck.py                体检 CLI（只读）
-  schfix.py                  修正 CLI（默认 dry-run）
+  schchip.py                 多板过滤 / 多单元芯片一致性 / 悬空脚豁免
+  schfix.py                  受控修正 CLI（默认 dry-run）
+  schpatch.py                已有原理图按需修改 + 差量校验（默认 dry-run）
   schemedit.py               区域化编辑/设计 CLI（默认 dry-run）
   schpage.py                 新建图页 CLI（默认 dry-run）
-  schcopy.py                 跨工程“抄电路” CLI（默认 dry-run）
+  schpart.py                 无分区框时自动推断一级分区
   schpartition.py            分区规范校验 CLI（只读）
-  schdesign.py               网表驱动设计 CLI（默认 dry-run）
+  schdesign.py               网表驱动设计 / 二级分区模板布局 CLI（默认 dry-run）
+  schreplace.py              通用模块替换（接口保持型）
+  schrebuild.py              一级分区重建（自动选位 / 新建图页）
+  schmodule.py               模块接口契约导出 / 校验
+  schcopy.py                 跨工程“抄电路” CLI（默认 dry-run）
+  schimport.py               外部识别结果导入（schemjenny.circuit/1）
   schlib.py                  设计阶段库解析（lcsc/query → resolved）
   schplace.py                放置 CLI（消费 resolved，EDA API）
-  schir/                     解析、IR、网表、语义、规则、知识卡、修正、编辑、设计
+  schir/                     解析、IR、网表、语义、规则、知识卡、修正、编辑、设计、搬运
     cards/                   内置器件知识卡
 references/
   device-cards.md            知识卡规范
   ai-review.md               审查包与锚点校验格式
   fix-workflow.md            受控修正、写入语义与回滚
+  patch-workflow.md          已有原理图按需修改 spec 与差量校验
   edit-workflow.md           区域化编辑 spec、操作与限制
   design-workflow.md         网表驱动设计 spec、布局/连线与复验
+  layout-templates.md        二级分区布局模板、槽位语义、组间拼装
+  partition-guide.md         分区规范：一级/二级分区规则、命名、阈值与规则速查
+  module-interface.md        模块接口契约
+  circuit-import.md          外部电路识别结果导入接口
   library-placement.md       从 EDA 综合库搜索/放置器件
   copy-workflow.md           跨工程“抄电路” spec、导入规则与复验
-  partition-guide.md         分区规范：一级/二级分区规则、命名、阈值与规则速查
 ```
 
 ## 设计取舍

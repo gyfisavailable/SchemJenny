@@ -68,7 +68,7 @@ def main() -> int:
 
     out = rebuild_region(project, args.page, args.region,
                          cards_dir=os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                                "scripts", "schir", "cards"),
+                                                "schir", "cards"),
                          scale=args.scale, apply=True)
     if args.json:
         with open(args.json, "w", encoding="utf-8", newline="\n") as fh:

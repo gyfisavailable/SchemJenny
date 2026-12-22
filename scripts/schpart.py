@@ -83,7 +83,7 @@ def main() -> int:
         if not plan.ok:
             return 1
     cards = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         "scripts", "schir", "cards")
+                         "schir", "cards")
     res = apply_edits(Project.open(args.project), plan, cards)
     print("写入成功" if res.ok else f"写入失败：{getattr(res, 'error', '')}")
     return 0 if res.ok else 1
