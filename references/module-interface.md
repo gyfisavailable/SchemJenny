@@ -43,7 +43,7 @@ python scripts/schpart.py "<工程.eprj3>" --page Schematic1/P1 --json parts.jso
 # 2) 导出模块接口契约
 python scripts/schmodule.py "<工程.eprj3>" --page Schematic1/P1 --json contract.json
 
-# 3) 改这个模块的内部（换器件 / 用模板重排 / 从 LCSC 重新选型……）
+# 3) 改这个模块的内部（换器件 / 用模板重排 / 需要时按用户给定料号重新选型……）
 
 # 4) 校验接口没被改坏（只比端口集合 + 每个端口的外部引脚）
 python scripts/schmodule.py "<工程.eprj3>" --page Schematic1/P1 --check contract.json

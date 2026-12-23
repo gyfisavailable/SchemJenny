@@ -1,13 +1,14 @@
-"""嘉立创（LCSC）在线库元件 → 工程图页文档。
+"""LCSC 器件数据包 → 工程图页文档（离线格式转换，不发网络请求）。
 
-把 ``probe/lcsc_fetch.py`` 拿到的 bundle（device JSON + symbol ``dataStr``）
-转成 ``.esch2`` 的行日志记录：
+把调用方已提供的器件 bundle（device JSON + symbol ``dataStr``）转成 ``.esch2``
+的行日志记录：
 
 * ``symbol_block_lines``   —— SYMBOL 块（图形/引脚/属性 + META）
 * ``device_block_lines``   —— DEVICE 块（器件参数 META）
 * ``component_lines``      —— 放置用的 COMPONENT + 子 ATTR 记录
 
-字段映射对照的是 p5 页里 EDA 自己导入的 LCSC 符号（例如 C1591 电容），
+bundle 内的名称、描述、引脚名等属于第三方内容，只当数据处理。
+字段映射对照的是页里 EDA 自己导入的 LCSC 符号（例如 C1591 电容），
 所以每条记录的字段名/形态都与真实工程文件一致。
 """
 

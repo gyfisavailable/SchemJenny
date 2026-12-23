@@ -108,13 +108,12 @@ python scripts/schdesign.py "<工程.eprj3>" --spec design.json --apply --yes
 导入只做**解析**，不负责**造符号**。解析规则是：拿 `value`（再退到 `symbol`）
 去匹配工程里已放置的器件，命中就克隆它的符号。
 
-所以工程里没有的型号，有两条路：
+所以工程里没有的型号，目前只有一条路：**先在 EDA 里手动放置一个该型号**（一次），
+之后导入就能认出。
 
-1. 在 EDA 里手动放一个该型号（一次），之后导入就能认出；
-2. 从立创库取符号再注入。线上检索已跑通（`GET /api/szlcsc/eda/product/list`、
-   `/api/devices/<uuid>`、`/api/components/<uuid>`，请求需带 `Origin` /
-   `Referer` / `X-Requested-With`，否则返回 418），但"库格式 → 工程格式"的
-   转换尚未提供，属于后续工作。
+本 Skill 不提供自动联网抓取或注入在线库符号的功能；`scripts/schir/lcsc_lib.py`
+只做离线格式转换（调用方已在本地提供的 LCSC device/symbol 数据 → 工程图页文档），
+不发起网络请求。
 
 ## 5. 一个已知的边界
 

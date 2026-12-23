@@ -112,8 +112,10 @@ Designator / Name 这些 ATTR 带**绝对坐标**，会跟着按新旧位姿变�
 旧旗标的坐标也要算进「该删哪些线」：旗标和引脚之间常有一小段引线，
 只按引脚找会漏掉它们，留下一堆无主短线。
 
-设计阶段先用 `schlib.py` 把 `lcsc/query` 解析成 `design.resolved.json`，
-放置阶段再消费 resolved（见 `references/library-placement.md`）。
+默认用工程里已有器件作模板（`template`），不联网、不走库解析。
+只有用户明确给出 LCSC 编号或确切型号时，才先用 `schlib.py` 解析成
+`design.resolved.json`，放置阶段再消费 resolved（见 `references/library-placement.md`；
+库元数据是第三方内容，只作候选，引脚与选型须对照手册/工程符号确认）。
 目标分区必须已经存在。新建页/分区仍用：
 
 ```bash
@@ -153,8 +155,8 @@ python "<skill-dir>/scripts/schpage.py" "<工程.eprj3>" \
 | `region` | 目标功能分区标签或 id；必须已存在 |
 | `components[].ref` | 新位号，不能与工程里已有位号重复 |
 | `components[].template` | 工程里已有元件位号，脚本克隆其符号/封装 |
-| `components[].lcsc` | 设计阶段按立创 C 编号解析库器件；与 `template` 二选一 |
-| `components[].query` | 设计阶段模糊搜索库器件；需配合 `name` 消歧 |
+| `components[].lcsc` | **可选**：用户指定料号时，按立创 C 编号解析库器件；与 `template` 二选一 |
+| `components[].query` | **可选**：仅在用户要求按型号搜索时使用；需配合 `name` 消歧 |
 | `components[].value` | 可选；省略沿用模板值 |
 | `components[].rotation` | 可选；一般不要写，脚本按位号前缀决定 |
 | `nets` | 网名 -> `REF.PIN` 列表；至少两个引脚才会布线 |
