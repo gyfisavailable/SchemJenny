@@ -3,7 +3,9 @@
 > 面向立创EDA专业版（LCEDA Pro）的原理图 **检查 · 修改 · 重建 · 搬运** Skill。
 > 看得懂、查得出、改得准、证得清：先找问题，只改该改的，再证明其余没被动过。
 
-SchemJenny 是一个可直接安装的 Agent Skill。它解析 `.eprj3` 工程文件，从图元重建网表，把“检查、修改、重建、搬运”都做成可复验的脚本流程：体检只读；写入默认 dry-run，只有显式 `--apply --yes` 才落盘，并带备份、写后复验和失败自动回滚。
+**关键词**：嘉立创EDA · 嘉立创EDA专业版 · LCEDA · LCEDA Pro · EasyEDA Pro · 原理图绘制 · 原理图设计 · 原理图检查 · 原理图审查 · 原理图修改 · 原理图重建 · 网表 · PCB 原理图 · 电子设计自动化（EDA） · AI Agent Skill · 开源硬件
+
+SchemJenny 是一个可直接安装的 Agent Skill，面向**嘉立创EDA（LCEDA / LCEDA Pro / EasyEDA Pro）** 的 `.eprj3` 原理图工程。它解析工程文件，从图元重建网表，把**原理图绘制**之后的“检查、修改、重建、搬运”做成可复验的脚本流程：体检只读；写入默认 dry-run，只有显式 `--apply --yes` 才落盘，并带备份、写后复验和失败自动回滚。检查通过后重建出的干净网表可直接作为后续 **PCB** 设计的输入；本 Skill 只处理原理图，不做 PCB 布局布线。
 
 ## 解决的三类问题
 
@@ -34,6 +36,8 @@ SchemJenny 是一个可直接安装的 Agent Skill。它解析 `.eprj3` 工程�
 | `schpage.py` · `schpart.py` | 新建图页并画分区框 · 无框时自动推断一级分区 |
 
 分区规范（一级功能块、二级 `layout_groups` 模板）见 `references/partition-guide.md`。
+
+对已有原理图做小改（`schpatch`）尽量不移动已有器件、不绕动已有导线；新增电路另找位置；整块重排用模块替换 / 分区重建 / 模板布局流程。
 
 ### 3. 从已有工程搬运电路：抄电路
 
@@ -326,7 +330,7 @@ python scripts/schcheck.py <工程.eprj3> --list-missing
 
 脚本会列出缺卡芯片并生成 `cards_draft.json`。按手册填写后，人工复核并置 `reviewed: true`，下次体检自动生效。
 
-当前内置：`SGM5100`、`STM32F103C8T6`、`TPS7A2033`、`ADA4937-1`、`LD39050`。
+当前内置 **61 张**器件知识卡（运放/比较器/LDO/DC-DC/MCU/USB 转串口/RS-485/CAN/电平转换/传感器/ADC 等），清单见 `scripts/schir/cards/README.md`；可用 `python scripts/schcheck.py --check-cards` 自检。
 
 卡片规范、严重度映射与填卡原则见 [`references/device-cards.md`](references/device-cards.md)。
 
