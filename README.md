@@ -3,7 +3,7 @@
 > 面向立创EDA专业版（LCEDA Pro）的原理图 **检查 · 修改 · 重建 · 搬运** Skill。
 > 看得懂、查得出、改得准、证得清：先找问题，只改该改的，再证明其余没被动过。
 
-**关键词**：嘉立创EDA · 嘉立创EDA专业版 · LCEDA · LCEDA Pro · EasyEDA Pro · 原理图绘制 · 原理图设计 · 原理图检查 · 原理图审查 · 原理图修改 · 原理图重建 · 网表 · PCB 原理图 · 电子设计自动化（EDA） · AI Agent Skill · 开源硬件
+**关键词**：#嘉立创EDA AI生态热身赛 · 嘉立创EDA · 嘉立创EDA专业版 · LCEDA · LCEDA Pro · EasyEDA Pro · 原理图绘制 · 原理图设计 · 原理图检查 · 原理图审查 · 原理图修改 · 原理图重建 · 网表 · PCB 原理图 · 电子设计自动化（EDA） · AI Agent Skill · 开源硬件
 
 SchemJenny 是一个可直接安装的 Agent Skill，面向**嘉立创EDA（LCEDA / LCEDA Pro / EasyEDA Pro）** 的 `.eprj3` 原理图工程。它解析工程文件，从图元重建网表，把**原理图绘制**之后的“检查、修改、重建、搬运”做成可复验的脚本流程：体检只读；写入默认 dry-run，只有显式 `--apply --yes` 才落盘，并带备份、写后复验和失败自动回滚。检查通过后重建出的干净网表可直接作为后续 **PCB** 设计的输入；本 Skill 只处理原理图，不做 PCB 布局布线。
 
