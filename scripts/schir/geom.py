@@ -2,7 +2,7 @@
 
 `design.py` / `grouplayout.py` / `router.py` 共用，避免各处重复实现导致漂移。
 
-约定（与 `ir.transform_point` 一致）：先按 mirror 镜像 x，再逆时针旋转，最后平移。
+约定（与 `ir.transform_point` 一致）：先逆时针旋转，再按 mirror 镜像 x，最后平移。
 """
 
 from __future__ import annotations
@@ -14,6 +14,11 @@ from .ir import Part, transform_point
 
 #: 引脚包围盒外扩量；布局时用它做器件占位，避免器件贴太近。
 PAD = 10.0
+#: 两脚共线无源件（电阻/电容/电感/二极管）的各向异性外扩量：
+#: 引脚端头本身已在本体外 8~10 单位处，沿引脚轴向只需留 4 单位（避免 60×20
+#: 过大占位挤压布局），垂直本体方向留 7 单位（总厚 14，完整包住 8~10 本体）。
+PAD_2PIN_ALONG = 4.0
+PAD_2PIN_ACROSS = 7.0
 #: 器件本体相对引脚包围盒向内收缩量；导线不允许穿过收缩后的矩形。
 BODY_INSET = 8.0
 #: 本体最小厚度。两脚件的引脚共线，垂直方向原始厚度为 0，
@@ -40,10 +45,10 @@ def local_pin_offsets(part: Part) -> list[tuple[str, float, float]]:
             out.append((pin.number, pin.local_x, pin.local_y))
             continue
         dx, dy = pin.x - part.x, pin.y - part.y
+        if part.mirror:
+            dx = -dx
         lx = dx * cos_r - dy * sin_r
         ly = dx * sin_r + dy * cos_r
-        if part.mirror:
-            lx = -lx
         out.append((pin.number, lx, ly))
     return out
 
@@ -58,13 +63,34 @@ def rotated_offsets(part: Part, rotation: float, mirror: bool) -> dict[str, tupl
 
 def pin_bbox(part: Part, rotation: float, mirror: bool,
              pad: float = PAD) -> tuple[float, float, float, float]:
-    """引脚包围盒（相对锚点），外扩 `pad`。"""
+    """引脚包围盒（相对锚点），外扩 ``pad``。
+
+    对两脚共线器件（电阻/电容等），默认采用更贴合真实符号轮廓的紧凑外扩
+    （沿引脚轴向 ``PAD_2PIN_ALONG=4``、垂直方向 ``PAD_2PIN_ACROSS=7``），
+    避免把 40 单位长的阻容撑成 60×20 导致紧邻元件互相挤压。
+    """
     offs = rotated_offsets(part, rotation, mirror)
     if not offs:
         return (-pad, -pad, pad, pad)
     xs = [o[0] for o in offs.values()]
     ys = [o[1] for o in offs.values()]
-    return (min(xs) - pad, min(ys) - pad, max(xs) + pad, max(ys) + pad)
+    x0, x1 = min(xs), max(xs)
+    y0, y1 = min(ys), max(ys)
+    # 单排排针/连接器：所有引脚共线且偏离符号锚点（如 1x20 排针引脚在 x=-20、本体在 x=-10..+10）。
+    # 把符号锚点 0.0 也纳入外包盒，避免本体背侧被截掉导致相邻排针重叠或通道过窄。
+    if len(offs) >= 2:
+        if abs(x1 - x0) <= 1e-6 and abs(x0) > 1e-6:
+            return (min(x0, 0.0) - pad, y0 - pad, max(x1, 0.0) + pad, y1 + pad)
+        if abs(y1 - y0) <= 1e-6 and abs(y0) > 1e-6:
+            return (x0 - pad, min(y0, 0.0) - pad, x1 + pad, max(y1, 0.0) + pad)
+    if len(offs) == 2 and abs(pad - PAD) < 1e-9:
+        if abs(y1 - y0) <= 1e-6 and x1 - x0 >= 10.0:
+            return (x0 - PAD_2PIN_ALONG, y0 - PAD_2PIN_ACROSS,
+                    x1 + PAD_2PIN_ALONG, y1 + PAD_2PIN_ACROSS)
+        if abs(x1 - x0) <= 1e-6 and y1 - y0 >= 10.0:
+            return (x0 - PAD_2PIN_ACROSS, y0 - PAD_2PIN_ALONG,
+                    x1 + PAD_2PIN_ACROSS, y1 + PAD_2PIN_ALONG)
+    return (x0 - pad, y0 - pad, x1 + pad, y1 + pad)
 
 
 def body_bbox(part: Part, rotation: float, mirror: bool,
@@ -87,9 +113,40 @@ def body_bbox(part: Part, rotation: float, mirror: bool,
     xs = [o[0] for o in offs.values()]
     ys = [o[1] for o in offs.values()]
     x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
+    # 单排排针/连接器：引脚全在一条边（如 x=-20），本体在引脚到符号原点（及背侧）之间。
+    # 若按引脚包围盒居中内缩，本体会错误地盖在引脚线上，而真正本体区域 (-10..+10) 反而空着，
+    # 导致导线/stub 往反方向直接穿过排针本体。
+    if abs(x1 - x0) <= 1e-6 and abs(x0) > 1e-6:
+        d = 1.0 if x0 > 0 else -1.0
+        near = x0 - d * inset
+        far = (-d * max(10.0, min_thickness / 2.0)
+               if abs(x0) > inset else near - d * min_thickness)
+        return (min(near, far), y0 - 4.0, max(near, far), y1 + 4.0)
+    if abs(y1 - y0) <= 1e-6 and abs(y0) > 1e-6:
+        d = 1.0 if y0 > 0 else -1.0
+        near = y0 - d * inset
+        far = (-d * max(10.0, min_thickness / 2.0)
+               if abs(y0) > inset else near - d * min_thickness)
+        return (x0 - 4.0, min(near, far), x1 + 4.0, max(near, far))
     cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
     hw = max((x1 - x0) / 2.0 - inset, min_thickness / 2.0)
     hh = max((y1 - y0) / 2.0 - inset, min_thickness / 2.0)
+
+    # 3 脚运放/比较器子单元（无电源脚，如 LM324.2）的两只输入脚在一条竖边、
+    # 输出脚在对面竖边，引脚包围盒在 y 方向只有 ±10。按 BODY_INSET=8 内缩后
+    # hh 会变成 6，而该子单元实际画出的三角形顶点在 ±20.5；于是 y=±10 的
+    # 输入脚高度完全没有本体保护，水平导线会直接横穿三角形。这类符号的
+    # 上/下边没有引脚，y 方向不需要留出线余量，恢复到至少覆盖三角形半高。
+    if (len(offs) == 3 and x1 - x0 >= 40.0 and y1 - y0 <= 30.0
+            and all(abs(px - x0) <= 1e-6 or abs(px - x1) <= 1e-6
+                    for px, _py in offs.values())):
+        hh = max((y1 - y0) / 2.0 + 10.5, 20.5)
+    # 90°/270° 旋转后几何转置：两只引脚在一条横边、另一只在对面横边，
+    # 同样按上述理由恢复 x 方向的本体半宽。
+    elif (len(offs) == 3 and y1 - y0 >= 40.0 and x1 - x0 <= 30.0
+            and all(abs(py - y0) <= 1e-6 or abs(py - y1) <= 1e-6
+                    for _px, py in offs.values())):
+        hw = max((x1 - x0) / 2.0 + 10.5, 20.5)
     return (cx - hw, cy - hh, cx + hw, cy + hh)
 
 
@@ -167,6 +224,15 @@ def two_terminal_exits(part: Part, rotation: float, mirror: bool,
     if len(terminals) != 2:
         return exits
     offs = rotated_offsets(part, rotation, mirror)
+    if len(offs) == 2:
+        xs = [o[0] for o in offs.values()]
+        ys = [o[1] for o in offs.values()]
+        # 2 脚单排排针（如 1x2 排针引脚在 (-20, ±5)）：两脚共线且偏离锚点轴线，
+        # 属于同侧出线连接器，不能覆盖成电阻/电容那样的两端反向出线。
+        if (abs(max(xs) - min(xs)) < 1e-6 and abs(sum(xs)) > 1e-6) or (
+            abs(max(ys) - min(ys)) < 1e-6 and abs(sum(ys)) > 1e-6
+        ):
+            return exits
     a, b = terminals
     if a not in offs or b not in offs:
         return exits

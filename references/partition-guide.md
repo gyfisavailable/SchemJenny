@@ -13,6 +13,11 @@ python "<skill-dir>/scripts/schpartition.py" "<工程.eprj3>" --page Schematic1/
 # 校验 design.json 的二级分组
 python "<skill-dir>/scripts/schpartition.py" "<工程.eprj3>" --spec design.json
 
+# 功能区一级分区拆分规划（只读）：判断现有分区/整页要不要拆成多个一级分区
+python "<skill-dir>/scripts/schpart.py" "<工程.eprj3>" --plan --page Schematic1/P5
+python "<skill-dir>/scripts/schpart.py" "<工程.eprj3>" --plan --page Schematic1/P5 \
+    --region "2019 电赛综合测评：NE555 信号源 + LM324 信号处理" --json split.json
+
 # 在 schdesign / schrebuild 的 dry-run 计划里也会自动校验并列出问题
 ```
 
@@ -28,7 +33,18 @@ python "<skill-dir>/scripts/schpartition.py" "<工程.eprj3>" --spec design.json
 
 ## 2. 一级分区规范
 
-一级分区是**可独立命名、独立理解、独立重建和复用**的功能单元。
+一级分区是**可独立命名、独立理解、独立重建和复用**的功能单元。判断依据是“这个区
+能否完成一个有意义的功能”，不要按模拟/数字器件一刀切（数字内部也要按多个时钟源、
+逻辑块、ADC/DAC、主控、接口等划分）。
+
+`schpart.py --plan` 输出 `schemjenny.primary_partitions/1` 结构化拆分规划：
+- 先按核心器件/拓扑找“叶子功能块”（定时器/晶振时钟源/运放级/比较器/稳压器/
+  ADC/DAC/逻辑/主控/接口），外围件按非全局电源网归属，仅电源地的器件按位置兜底；
+- 同颗物理多单元芯片（如 LM324 的 U42A..D）不拆到多个一级区；
+- 同一条模拟信号流上的运放/比较器级合并为 `analog_chain`，给出 `signal_flow`
+  主链顺序和 `left_to_right` 布局策略；
+- 多个独立功能区时 `decision="split"`，并列出每个候选区的成员、对外端口（跨区
+  边界网）、布局策略与证据；只有一个核心+外围时 `decision="keep"`。
 
 | 规则 | 要求 | 检查 |
 |---|---|---|
@@ -50,7 +66,7 @@ python "<skill-dir>/scripts/schpartition.py" "<工程.eprj3>" --spec design.json
 
 | 规则 | 要求 | 检查 |
 |---|---|---|
-| 一组一模板 | 每组对应一个内置模板（`chip_core` / `chip_container` / 晶振模板 / `reset_block` / `ldo_3pin` / `led_branch` / `decoupling_row` / 排针模板 / `series_chain` 等） | warning `L1.PARTITION_GROUP_NO_TEMPLATE` |
+| 一组一模板 | 每组对应一个内置模板（`chip_core` / `chip_container` / 晶振模板 / `reset_block` / `ldo_3pin` / `led_branch` / `decoupling_row` / `opamp` / `series_parallel` / 排针模板 / `series_chain` 等） | warning `L1.PARTITION_GROUP_NO_TEMPLATE` |
 | 一一级区一中心组 | 每个一级区恰好一个中心/锚定组（`place: center`）；其余是外围子组 | error `L0.PARTITION_MULTI_CENTER`；warning `L1.PARTITION_NO_CENTER` |
 | 全覆盖且互斥 | 一级区内每个器件恰好属于一个二级组；未知位号、跨组重复、空组都要报错 | error `L0.PARTITION_UNKNOWN_REF` / `L0.PARTITION_GROUP_OVERLAP` / `L0.PARTITION_GROUP_EMPTY`；warning `L1.PARTITION_UNASSIGNED` |
 | 成员一致 | `members` 与 `slots` 同时给出时必须一致 | error `L0.PARTITION_SLOTS_MISMATCH` |

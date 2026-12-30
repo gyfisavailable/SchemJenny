@@ -16,6 +16,7 @@ CLI: ``python scripts/schrebuild.py <工程> --page P1 --region <标签> [--appl
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 from dataclasses import dataclass, field
@@ -52,6 +53,8 @@ class RebuildPlan:
     area: tuple[float, float, float, float] | None = None
     problems: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    #: 功能区拆分规划（只读分析）：判断本一级分区是否其实包含多个功能区。
+    primary_partition_plan: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -62,6 +65,7 @@ class RebuildPlan:
             "bbox": list(self.bbox) if self.bbox else None,
             "area": list(self.area) if self.area else None,
             "problems": self.problems, "warnings": self.warnings,
+            "primary_partition_plan": self.primary_partition_plan,
         }
 
 
@@ -116,17 +120,102 @@ def _find_free_rect(ir, page: str, w: float, h: float, step: float = 10.0):
     return None
 
 
-def _build_spec(project, page: str, refs: list[str], ir, nl) -> dict[str, Any]:
-    """同 ref 模板 + 端口网名 + 内部无名网（>=2 脚）临时名；单脚无名网忽略。"""
-    mod = set(refs)
+def _build_spec(project, page: str, refs: list[str], ir, nl,
+                parts: list | None = None) -> dict[str, Any]:
+    """同模板重建 spec；多单元器件按单元展开，内部用唯一临时位号布局后写回同位号。
+
+    ``refs`` 保留原始（可能重复）位号列表用于旧模块识别；``parts`` 必须是本分区里
+    的真实 Part。每个单元有不同 ``part_id`` 和引脚集合，布局阶段用别名区分，
+    写回操作仍使用原 ref + ``template_part_id`` + 共享 ``unique_id``。
+    """
+    refs_set = set(refs)
+    if parts is None:
+        parts = [c for c in ir.real_parts
+                 if c.page == page and c.ref in refs_set]
+    parts = sorted((c for c in parts if c.is_real),
+                   key=lambda c: (c.ref, c.part_id))
+    if not parts:
+        raise ValueError(f"重建区域没有可用器件：{sorted(refs_set)}")
+
+    by_ref: dict[str, list] = {}
+    for part in parts:
+        by_ref.setdefault(part.ref, []).append(part)
+    all_units_by_ref: dict[str, int] = {}
+    for part in ir.real_parts:
+        if part.ref in by_ref:
+            all_units_by_ref[part.ref] = all_units_by_ref.get(part.ref, 0) + 1
+
+    used = {str(c.ref) for c in ir.real_parts if c.ref}
+    aliases: dict[tuple[str, str], str] = {}
+    for ref in sorted(by_ref):
+        group = by_ref[ref]
+        for i, part in enumerate(group, start=1):
+            if len(group) == 1:
+                alias = ref
+            else:
+                n = i
+                alias = f"{ref}__u{n}"
+                while alias in used:
+                    n += 1
+                    alias = f"{ref}__u{n}"
+                used.add(alias)
+            aliases[(part.primitive_id or f"{ref}:{part.part_id}")] = alias
+
+    # 引脚 → 内部别名。多单元芯片在封装上引脚应无重叠；真遇到重叠就明确报错，
+    # 不能猜 unit，否则重建会静默接到错误单元。
+    pin_alias: dict[tuple[str, str], str] = {}
+    for part in parts:
+        alias = aliases[part.primitive_id or f"{part.ref}:{part.part_id}"]
+        for pin in part.pins:
+            key = (part.ref, str(pin.number))
+            old = pin_alias.get(key)
+            if old is not None and old != alias:
+                raise ValueError(
+                    f"位号 {part.ref} 的多个单元共用引脚 {pin.number}，无法唯一映射重建网表")
+            pin_alias[key] = alias
+
+    components: list[dict[str, Any]] = []
+    for ref in sorted(by_ref):
+        group = by_ref[ref]
+        all_units = all_units_by_ref.get(ref, 1)
+        unique_id = ""
+        if all_units > 1:
+            for part in group:
+                unique_id = str(part.properties.get("Unique ID") or "").strip()
+                if unique_id:
+                    break
+            if not unique_id:
+                unique_id = hashlib.sha1(
+                    f"rebuild:{page}:{ref}".encode("utf-8")).hexdigest()[:8]
+        for part in group:
+            alias = aliases[part.primitive_id or f"{ref}:{part.part_id}"]
+            item: dict[str, Any] = {
+                "ref": alias,
+                "final_ref": ref,
+                "template": ref,
+            }
+            if all_units > 1:
+                item["template_part_id"] = part.part_id
+                item["unique_id"] = unique_id
+            components.append(item)
+
+    def mapped(pin: str) -> str:
+        ref, num = pin.rsplit("-", 1)
+        if ref not in by_ref:
+            return pin
+        alias = pin_alias.get((ref, num))
+        if alias is None:
+            raise ValueError(f"找不到 {ref}.{num} 对应单元，无法重建网表")
+        return f"{alias}.{num}"
+
     nets: dict[str, list[str]] = {}
     for name, pins in nl.nets.items():
-        inside = [x for x in pins if x.split("-")[0] in mod]
+        inside = [mapped(x) for x in pins if x.rsplit("-", 1)[0] in by_ref]
         if inside:
             nets[name] = inside
     ni = 0
     for group in nl.unnamed:
-        inside = [x for x in group if x.split("-")[0] in mod]
+        inside = [mapped(x) for x in group if x.rsplit("-", 1)[0] in by_ref]
         if len(inside) >= 2:
             name = f"REG_N{ni}"
             while name in nets:
@@ -135,15 +224,11 @@ def _build_spec(project, page: str, refs: list[str], ir, nl) -> dict[str, Any]:
             nets[name] = inside
             ni += 1
 
-    def conv(x: str) -> str:
-        r, p = x.rsplit("-", 1)
-        return f"{r}.{p}"
-
     return {
         "page": page,
         "refs": list(refs),
-        "components": [{"ref": r, "template": r} for r in refs],
-        "nets": {k: [conv(x) for x in v] for k, v in nets.items()},
+        "components": components,
+        "nets": nets,
     }
 
 
@@ -167,6 +252,26 @@ def plan_rebuild(project, page: str, region_ref: str,
     plan.before = module_interfaces(
         project, page, partitions=[InferredPartition(
             kind="__region__", label=region.label or region.id, refs=plan.refs)])[0]
+
+    # 功能区拆分建议：一个一级区内含多个可独立命名的功能区时，整区重建会把
+    # 模拟/时钟/电源等不同布局语义混在一起（例如 NE555 与后级运放链）。
+    try:
+        from .funcpart import plan_primary_partitions
+        fp = plan_primary_partitions(project, page, region_ref=region.id)
+        plan.primary_partition_plan = fp
+        if fp.get("decision") == "split":
+            labels = "；".join(
+                f"{p.get('label')}（{len(p.get('members') or [])} 件）"
+                for p in fp.get("primary_partitions") or []
+            )
+            plan.warnings.append(
+                "L1.PRIMARY_SPLIT：一级分区 "
+                f"{region.label or region.id!r} 包含 {len(fp.get('primary_partitions') or [])} "
+                f"个可独立命名/独立布局的功能区：{labels}；建议先按功能区拆成多个"
+                "一级分区，再分别布局/重建（可用 schpart.py --plan 查看拆分方案）"
+            )
+    except Exception as exc:  # 规划失败不阻塞既有重建流程
+        plan.warnings.append(f"功能区拆分分析失败：{exc}")
 
     # 分区规范（references/partition-guide.md）：重建前提示本区的命名/一区多芯片/规模问题。
     # 只提示不拦截——重建本身不改一级分区边界，这些是给设计者的建议。
@@ -243,7 +348,13 @@ def rebuild_region(project, page: str, region_ref: str, cards_dir: str,
         project = Project.open(idx).for_page(page)
         ir = build_ir(project)
         nl = solve(ir)
-        spec = _build_spec(project, page, plan.refs, ir, nl)
+        current_region = _resolve_region(ir, page, plan.region)
+        current_parts = [
+            c for c in ir.real_parts
+            if c.page == page and current_region is not None
+            and c.region_id == current_region.id
+        ]
+        spec = _build_spec(project, page, plan.refs, ir, nl, parts=current_parts)
         spec["target_page"] = target_page
         spec["area"] = list(plan.area)
         res = replace_module(project, spec, cards_dir, apply=True)

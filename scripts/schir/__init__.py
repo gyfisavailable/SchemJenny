@@ -18,6 +18,7 @@ from .logdoc import DocBlock, Record, iter_records, load_records, reduce_records
 from .project import PageRef, Project, UniversalSettings
 from .ir import Part, Pin, Region, SchematicIR, Wire, build_ir, region_size_for_pins, transform_point
 from .conn import Netlist, compare, compare_partitions, solve
+from .funcpart import plan_primary_partitions, plan_primary_partitions_from_data
 
 __all__ = [
     "DocBlock",
@@ -41,6 +42,8 @@ __all__ = [
     "solve",
     "compare",
     "compare_partitions",
+    "plan_primary_partitions",
+    "plan_primary_partitions_from_data",
 ]
 
 __version__ = "0.1.0"

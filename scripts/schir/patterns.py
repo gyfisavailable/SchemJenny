@@ -190,7 +190,8 @@ def detect_patterns(parts: list[Part], nets: dict[str, list[str]]) -> list[Patte
             if not _is_res(r) or not _two_pin(r) or r.ref in used or r.ref == p.ref:
                 continue
             rns = _nets_of(r, pin_net)
-            if any(n and n in ns for n in rns):
+            # 必须共享非电源/地的局部信号网，不能因为都接了 GND 或 +3V3 就错配成 LED 支路
+            if any(n and not is_power(n) and n in ns for n in rns):
                 mate = r
                 break
         if mate:

@@ -158,8 +158,39 @@ def _refs_from_slots(slots: Any, known: set[str]) -> list[str]:
     return out
 
 
-def _refs_of(group: dict[str, Any]) -> list[str]:
-    return [str(r).strip() for r in (group.get("members") or []) if str(r).strip()]
+def _refs_of(group: dict[str, Any], known: set[str] | None = None) -> list[str]:
+    """组成员：直接 members / slots 加上嵌套 children 的成员（模板容器的子块）.
+
+    ``members`` 里的位号即使是未知的也保留，让后续未知位号校验报出来；
+    只有从 ``slots`` 反推时才用 ``known`` 过滤，因为键/值里混着槽位名。
+    """
+    out: list[str] = []
+
+    def add(ref: Any) -> None:
+        text = str(ref).strip()
+        if text and text not in out:
+            out.append(text)
+
+    for r in (group.get("members") or []):
+        add(r)
+    slots = group.get("slots") if group.get("slots") is not None else group.get("assign")
+    if slots is not None:
+        for r in _refs_from_slots(slots, known or set()):
+            add(r)
+    for child in (group.get("children") or []):
+        if isinstance(child, dict):
+            for r in _refs_of(child, known):
+                add(r)
+    return out
+
+
+def _child_refs_of(group: dict[str, Any], known: set[str] | None = None) -> set[str]:
+    """children 里的成员位号（不含父组自己的 slots/members）。"""
+    out: set[str] = set()
+    for child in (group.get("children") or []):
+        if isinstance(child, dict):
+            out.update(_refs_of(child, known))
+    return out
 
 
 def validate_spec_partitions(spec: dict[str, Any], component_refs: Iterable[str],
@@ -207,13 +238,17 @@ def validate_spec_partitions(spec: dict[str, Any], component_refs: Iterable[str]
                 label=label)
         seen_labels.setdefault(label, idx)
 
-        members = _refs_of(raw)
+        declared_members = [
+            str(r).strip() for r in (raw.get("members") or []) if str(r).strip()
+        ]
+        members = _refs_of(raw, known)
         slots = raw.get("slots") if raw.get("slots") is not None else raw.get("assign")
         slot_refs = _refs_from_slots(slots, known)
+        child_refs = _child_refs_of(raw, known)
 
-        if members and slot_refs:
-            only_m = [r for r in members if r not in slot_refs]
-            only_s = [r for r in slot_refs if r not in members]
+        if declared_members and slot_refs:
+            only_m = [r for r in declared_members if r not in slot_refs]
+            only_s = [r for r in slot_refs if r not in declared_members]
             if only_m or only_s:
                 parts = []
                 if only_m:
@@ -224,7 +259,7 @@ def validate_spec_partitions(spec: dict[str, Any], component_refs: Iterable[str]
                     f"二级分区 {label!r} 的 members 与 slots 不一致（" + "；".join(parts) + "）",
                     label=label)
 
-        effective = members or slot_refs
+        effective = list(dict.fromkeys((members or slot_refs) + sorted(child_refs)))
         if not effective:
             add("L0.PARTITION_GROUP_EMPTY", "error",
                 f"二级分区 {label!r} 没有成员（members 和 slots 都为空）", label=label)

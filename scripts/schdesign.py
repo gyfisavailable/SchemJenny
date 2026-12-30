@@ -88,6 +88,21 @@ def _print_plan(design) -> None:
     for net, pins in design.expected_nets.items():
         print(f"  {net:16s} {'、'.join(pins)}")
     print(f"编辑操作：{len(design.edit_spec.get('operations') or [])}")
+    if getattr(design, "quality", None):
+        q = design.quality
+        m = q.get("metrics") or {}
+        print(
+            f"\n质量评估：评级 {q.get('grade', '?')}"
+            f"（交叉={m.get('cross', 0)} 折弯={m.get('bends', 0)} "
+            f"网名退化={len(m.get('label_nets') or [])} "
+            f"近距平行={m.get('near_parallel', 0)} 短折={m.get('short_jogs', 0)} "
+            f"反向出线={m.get('reversed_exits', 0)} 贴脚旗标={m.get('pin_attached_flags', 0)} "
+            f"线长={m.get('length', 0):g}）"
+        )
+        if q.get("hints"):
+            print("优化建议：")
+            for h in q["hints"]:
+                print(f"  · {h}")
     if design.warnings:
         print("\n提示：")
         for w in design.warnings:
@@ -182,7 +197,7 @@ def _run_library_design(project, spec, args) -> int:
         "region": spec.get("region"),
         "components": [{"ref": c.ref, "existing": True} for c in layout.components],
         "nets": spec.get("nets", {}),
-        "layout_groups": spec.get("layout_groups", []),
+        "layout_groups": spec.get("layout_groups") or layout.auto_layout_groups or [],
     }
     after = Project.open(args.project)
     after_ir = build_ir(after)
@@ -229,6 +244,10 @@ def main() -> int:
     ap.add_argument("--yes", action="store_true", help="确认写入")
     ap.add_argument("--no-rollback", action="store_true", help="结构校验失败时保留写入现场，不回滚")
     ap.add_argument("--layout-only", action="store_true", help="只摆器件，不布线")
+    ap.add_argument("--no-auto-groups", action="store_true",
+                    help="关闭纯网表自动推导 layout_groups，强制沿用旧脚本布局")
+    ap.add_argument("--dump-groups", default="",
+                    help="将自动推导（或当前生效）的 layout_groups 导出为 JSON 文件")
     ap.add_argument("--cards", default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                     "schir", "cards"))
     ap.add_argument("--bom-mode", choices=["hand", "smt", "off"], default="hand")
@@ -255,6 +274,8 @@ def main() -> int:
     if not isinstance(spec, dict):
         print("design 顶层必须是对象", file=sys.stderr)
         return 2
+    if args.no_auto_groups:
+        spec["auto_layout"] = False
 
     project = Project.open(args.project)
     # 多板工程：按 spec 的目标页收窄到同一块板，避免别的板上同号器件（U4）被当成模板
@@ -269,6 +290,12 @@ def main() -> int:
     design = build_design_plan(project, spec, route_nets=not args.layout_only)
     if not args.quiet:
         _print_plan(design)
+    if args.dump_groups:
+        dumped = design.auto_layout_groups or spec.get("layout_groups") or spec.get("groups") or []
+        with open(args.dump_groups, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(dumped, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        print(f"分组模板：{os.path.abspath(args.dump_groups)}")
     if args.json:
         with open(args.json, "w", encoding="utf-8", newline="\n") as fh:
             json.dump({
@@ -287,9 +314,11 @@ def main() -> int:
                     for p in design.patterns
                 ],
                 "layout_groups": design.layout_groups,
+                "auto_layout_groups": design.auto_layout_groups,
                 "layout_mode": design.layout_mode,
                 "layout_report": design.layout_report,
                 "power_flag_slots": design.power_flag_slots,
+                "quality": design.quality,
                 "edit_spec": design.edit_spec,
                 "warnings": design.warnings,
                 "errors": design.errors,

@@ -30,6 +30,7 @@ from .checks.l0 import Issue
 from .conn import solve
 from .fix import check_project
 from .ir import Region, SchematicIR, build_ir, region_size_for_pins, transform_point
+from .patterns import is_gnd
 from .project import Project
 from .writer import (
     PageContext,
@@ -89,6 +90,9 @@ class EditPlan:
     records: list[str] = field(default_factory=list)
     doc_imports: list[DocImport] = field(default_factory=list)
     expected_refs: list[str] = field(default_factory=list)
+    #: ref -> 本批放置的 part_id 集合。多单元器件（同一 ref 的 .1/.2）允许多个；
+    #: 非多单元的同名放置仍是位号重复。
+    expected_ref_parts: dict[str, set[str]] = field(default_factory=dict)
     expected_ref_regions: dict[str, str] = field(default_factory=dict)
     expected_region_ids: list[str] = field(default_factory=list)
     expected_region_labels: list[str] = field(default_factory=list)
@@ -96,6 +100,8 @@ class EditPlan:
     expected_flags: list[dict[str, Any]] = field(default_factory=list)
     #: 被移动器件的新位姿：ref -> {"x","y","rotation","mirror","page"}
     expected_moves: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: 原地旋转（不移动引脚）后的 expected rotation：primitive_id -> rotation
+    expected_rotations: dict[str, float] = field(default_factory=dict)
     #: 被删除导线（WIRE 记录 id），写后必须从 IR 里消失
     expected_wire_deletes: list[str] = field(default_factory=list)
     #: 被删除器件/旗标（COMPONENT 记录 id），写后必须从 IR 里消失
@@ -206,7 +212,8 @@ def plan_edits(project: Project, spec: dict[str, Any]) -> EditPlan:
                 # 一级分区「一区一主芯片」提示：看新框里已有的真器件
                 from .semantics import is_chip as _is_chip
                 inside = [pt for pt in ir.parts if pt.page == page_key
-                          and pt.is_real and region.contains(pt.x, pt.y)]
+                          and pt.is_real and region.contains(pt.x, pt.y)
+                          and pt.region_id not in cleared_regions]
                 chips = sorted({pt.ref for pt in inside if _is_chip(pt)})
                 if len(chips) > 1:
                     plan.warnings.append(
@@ -310,6 +317,25 @@ def plan_edits(project: Project, spec: dict[str, Any]) -> EditPlan:
             )
             continue
 
+        if kind == "rotate_component":
+            recs, cid, err = _plan_rotate_component(ctx, ir, raw, ticket, idx)
+            if err:
+                plan.errors.append(err)
+                continue
+            records.extend(recs)
+            plan.expected_rotations[cid] = float(raw.get("rotation") or 0)
+            plan.operations.append(
+                EditOperation(
+                    kind=kind,
+                    summary=f"旋转 {raw.get('ref') or cid} 到 {float(raw.get('rotation') or 0):g}°",
+                    page=page_key,
+                    region="",
+                    data={"id": cid, "ref": raw.get("ref"),
+                          "rotation": float(raw.get("rotation") or 0)},
+                )
+            )
+            continue
+
         if not region_ref:
             plan.errors.append(f"operations[{idx}] 缺少 region")
             continue
@@ -324,6 +350,10 @@ def plan_edits(project: Project, spec: dict[str, Any]) -> EditPlan:
                 plan.errors.append(err)
                 continue
             records.extend(recs)
+            # 同一批里后续 add_region 可以在原位重建同名分区：
+            # 从候选集中摘掉已删除的旧框，避免 "同名候选 2 个" 解析失败。
+            if region in regions:
+                regions.remove(region)
             plan.operations.append(
                 EditOperation(
                     kind=kind,
@@ -363,20 +393,45 @@ def plan_edits(project: Project, spec: dict[str, Any]) -> EditPlan:
             continue
 
         if kind == "add_component":
-            # 该分区在这一批里先被 clear_region 清空过 → 同名位号可以重建
+            # 该分区在这一批里先被 clear_region 清空过 → 同名位号可以重建；
+            # 若原器件在别的已清空分区（如 clear + remove + 新建分区重建整页电路），
+            # 且该位号所有实例都在已清空分区里，同样允许重建。
+            ref0 = str(raw.get("ref") or "").strip()
             if region.id in cleared_regions:
                 raw = {**raw, "_region_cleared_before": True}
+            elif ref0:
+                old_parts = [p for p in ir.parts
+                             if p.ref == ref0 and p.page == page_key and p.is_real]
+                if old_parts and all(p.region_id in cleared_regions for p in old_parts):
+                    raw = {**raw, "_region_cleared_before": True}
+            _tpl_part, _tpl_ref, _tpl_err = _resolve_add_template(ir, raw)
+            if _tpl_err or _tpl_part is None:
+                plan.errors.append(f"operations[{idx}] {_tpl_err}")
+                continue
+            new_part_id = str(_tpl_part.part_id or "")
+            prev_parts = plan.expected_ref_parts.get(
+                str(raw.get("ref") or "").strip() or _tpl_ref, set())
+            if str(raw.get("ref") or "").strip() in plan.expected_refs:
+                # 同一位号再次 add：只允许多单元器件的不同单元（同符号前缀、
+                # part_id 不同）；其余仍是位号重复。
+                prefix = new_part_id.rsplit(".", 1)[0] if "." in new_part_id else ""
+                ok_multi = bool(prefix) and all(
+                    p != new_part_id and p.rsplit(".", 1)[0] == prefix
+                    for p in prev_parts)
+                if not ok_multi:
+                    plan.errors.append(
+                        f"operations[{idx}] 同一批操作里位号重复：{raw.get('ref')}")
+                    continue
             recs, ref, err = _plan_add_component(
                 project, ctx, ir, raw, region, zbase, ticket, idx, plan
             )
             if err:
                 plan.errors.append(err)
                 continue
-            if ref in plan.expected_refs:
-                plan.errors.append(f"operations[{idx}] 同一批操作里位号重复：{ref}")
-                continue
             records.extend(recs)
-            plan.expected_refs.append(ref)
+            if ref not in plan.expected_refs:
+                plan.expected_refs.append(ref)
+            plan.expected_ref_parts.setdefault(ref, set()).add(new_part_id)
             plan.expected_ref_regions[ref] = region.id
             plan.operations.append(
                 EditOperation(
@@ -664,6 +719,41 @@ def _plan_add_region(
     return region, recs, zbase
 
 
+def _resolve_add_template(ir: SchematicIR, raw: dict[str, Any]
+                          ) -> tuple[Any, str, str | None]:
+    """解析 add_component 的模板：支持多单元器件按单元挑选。
+
+    ``template`` 写位号（如 U20）；多单元器件同一 ref 有多个 PART，
+    用 ``template_part_id``（LM358P8.2）、``subpart``（".2" / "2"）或
+    ``unit`` 指定单元。返回 (Part, 规范化模板位号, 错误)。
+    """
+    template_ref = str(raw.get("template") or "").strip()
+    want_part = str(raw.get("template_part_id") or raw.get("subpart")
+                    or raw.get("unit") or "").strip()
+    candidates = [p for p in ir.parts
+                  if p.ref == template_ref and p.is_real]
+    if not candidates and template_ref:
+        candidates = [p for p in ir.parts if p.part_id == template_ref and p.is_real]
+    template = None
+    if want_part:
+        template = next((p for p in candidates if p.part_id == want_part), None)
+        if template is None:
+            suffix = want_part.lstrip(".")
+            template = next((p for p in candidates
+                             if p.part_id.endswith("." + suffix)
+                             or p.part_id.split(".")[-1] == suffix), None)
+        if template is None:
+            return None, template_ref, (
+                f"模板 {template_ref!r} 没有单元 {want_part!r}；"
+                f"可用：{'、'.join(sorted(p.part_id for p in candidates)) or '无'}"
+            )
+    else:
+        template = candidates[0] if candidates else None
+    if template is None or not template.is_real:
+        return None, template_ref, f"找不到元件模板：{template_ref!r}"
+    return template, (template.ref or template_ref), None
+
+
 def _plan_add_component(
     project: Project,
     ctx: PageContext,
@@ -675,10 +765,9 @@ def _plan_add_component(
     idx: int,
     plan: EditPlan,
 ) -> tuple[list[str], str, str | None]:
-    template_ref = str(raw.get("template") or "").strip()
-    template = ir.part_by_ref(template_ref)
-    if template is None or not template.is_real:
-        return [], "", f"operations[{idx}] 找不到元件模板：{template_ref!r}"
+    template, template_ref, err = _resolve_add_template(ir, raw)
+    if err or template is None:
+        return [], "", f"operations[{idx}] {err}"
     if not template.pins:
         return [], "", f"operations[{idx}] 模板 {template_ref} 没有引脚，不能克隆"
 
@@ -731,7 +820,10 @@ def _plan_add_component(
     if not isinstance(component, dict):
         return [], "", f"operations[{idx}] 找不到模板 COMPONENT 记录"
 
-    new_comp_id = new_id(f"{region.page}:{ref}:component:{ticket}")
+    new_comp_id = new_id(
+        f"{region.page}:{ref}:{template.part_id}:component:{ticket}:{idx}"
+    )
+    shared_uid = str(raw.get("unique_id") or "").strip()
     if any(ident == new_comp_id for _typ, ident in ctx.state) and not cleared_before:
         # id 由 page:ref 推导（刻意的：同 seed 同 id，便于重放）。
         # 但若这批里先 clear_region 删掉了同名器件，那个 id 的文件记录已被
@@ -749,6 +841,7 @@ def _plan_add_component(
     recs = [record_line("COMPONENT", ticket, new_comp_id, comp_payload)]
 
     has_value_attr = False
+    value_from_name = False     # Name 是 ={Value} 这类模板，Value 才是真值来源
     for (typ, ident), payload in src_ctx.state.items():
         if not isinstance(payload, dict) or payload.get("parentId") != template.primitive_id:
             continue
@@ -763,19 +856,25 @@ def _plan_add_component(
         if key == "Designator":
             child["value"] = ref
         elif key == "Unique ID":
-            child["value"] = new_comp_id[:8]
+            child["value"] = shared_uid or new_comp_id[:8]
         elif key == "Value":
             child["value"] = value
             has_value_attr = True
         elif key == "Name":
             old = child.get("value")
-            if isinstance(old, str) and old and not old.startswith("={") and value:
+            if isinstance(old, str) and old.startswith("={"):
+                value_from_name = True
+            elif isinstance(old, str) and old and value:
                 child["value"] = value
-        new_child_id = new_id(f"{region.page}:{ref}:{typ}:{ident}")
+        new_child_id = new_id(
+            f"{region.page}:{ref}:{template.part_id}:{typ}:{ident}"
+        )
         recs.append(record_line(typ, ticket, new_child_id, child))
-    if value not in (None, "") and not has_value_attr:
-        # 模板本身没有 Value 属性记录（值原为空，如按料号取值的电阻）：补一条，
-        # 否则 add_component 给的 value 会被静默丢弃。
+    if value not in (None, "") and not has_value_attr and value_from_name:
+        # 模板本身没有 Value 属性记录、但 Name 是 ={Value}（按参数取值的电阻电容）：
+        # 补一条 Value，否则 add_component 给的 value 会被静默丢弃。
+        # 像 LM358P8 这种 Name 直接就是料号的器件不能补——多单元符号里
+        # 两个单元的属性集合必须一致，补了一条会触发 EDA DRC INCONPARTATTR。
         base = next((dict(p) for p in src_ctx.state.values()
                      if isinstance(p, dict) and p.get("parentId") == template.primitive_id
                      and p.get("key")), None)
@@ -783,7 +882,7 @@ def _plan_add_component(
             base.update({"parentId": new_comp_id, "key": "Value", "value": value,
                          "keyVisible": False, "valueVisible": True, "x": x, "y": y})
             recs.append(record_line("ATTR", ticket,
-                                    new_id(f"{region.page}:{ref}:ATTR:Value"), base))
+                                    new_id(f"{region.page}:{ref}:{template.part_id}:ATTR:Value"), base))
     return recs, ref, None
 
 
@@ -918,6 +1017,66 @@ def _plan_move_component(
     return recs, ref, None
 
 
+def _plan_rotate_component(
+    ctx: PageContext,
+    ir: SchematicIR,
+    raw: dict[str, Any],
+    ticket: int,
+    idx: int,
+) -> tuple[list[str], str, str | None]:
+    """原地旋转一个器件（只改 rotation，不动锚点、不动导线）。
+
+    旗标这类单脚器件旋转不会改变引脚位置，因此不需要删线；用于把 GND /
+    电源旗标按连接线方向转正。多脚器件请用 move_component（旋转会改引脚位置）。
+    ATTR 的文字坐标与旋转角跟着一起转（旗标的 Name/Symbol 在符号外侧）。
+    """
+    cid = str(raw.get("id") or raw.get("component") or "").strip()
+    ref = str(raw.get("ref") or "").strip()
+    target = None
+    if cid:
+        target = next((p for p in ir.parts if p.primitive_id == cid), None)
+    elif ref:
+        target = ir.part_by_ref(ref)
+    if target is None:
+        return [], "", f"operations[{idx}] 找不到要旋转的器件（ref={ref!r} id={cid!r}）"
+    if target.page != ctx.page.key:
+        return [], "", f"operations[{idx}] {ref or cid} 不在目标图页 {ctx.page.key}"
+    if len(target.pins) > 1:
+        return [], "", (
+            f"operations[{idx}] {target.ref or cid} 有多个引脚，旋转会改引脚位置；"
+            "请用 move_component 一起更新位置和导线"
+        )
+    rotation = float(raw.get("rotation") or 0)
+    component = ctx.state.get(("COMPONENT", target.primitive_id))
+    if not isinstance(component, dict):
+        return [], "", f"operations[{idx}] 找不到 COMPONENT 记录：{target.primitive_id}"
+    comp_payload = dict(component)
+    old_rot = float(component.get("rotation") or 0)
+    comp_payload["rotation"] = rotation
+    recs = [record_line("COMPONENT", ticket, target.primitive_id, comp_payload)]
+
+    delta = rotation - old_rot
+    ox, oy = target.x, target.y
+    for (typ, ident), payload in ctx.state.items():
+        if not isinstance(payload, dict) or payload.get("parentId") != target.primitive_id:
+            continue
+        if payload.get("x") is None or payload.get("y") is None:
+            continue
+        child = dict(payload)
+        dx = float(payload["x"]) - ox
+        dy = float(payload["y"]) - oy
+        # 绕锚点旋转 delta（与器件旋转同向）
+        rad = math.radians(delta)
+        c, s = math.cos(rad), math.sin(rad)
+        nx, ny = ox + dx * c - dy * s, oy + dx * s + dy * c
+        child["x"] = round(nx, 2)
+        child["y"] = round(ny, 2)
+        if child.get("rotation") is not None:
+            child["rotation"] = (float(child["rotation"]) + delta) % 360.0
+        recs.append(record_line(typ, ticket, ident, child))
+    return recs, target.primitive_id, None
+
+
 def _plan_delete_wire(
     ctx: PageContext,
     wire_id: str,
@@ -1006,7 +1165,11 @@ def _plan_clear_region(
             continue
         if part.ref and part.ref in keep:
             continue
-        target = {"ref": part.ref} if part.ref else {"id": part.primitive_id}
+        # 多单元器件（如 U21 = LM358P8.1/.2）的各单元共享位号，但 primitive_id 不同。
+        # 按 ref 删会永远命中 ir.part_by_ref() 的第一个单元，留下其余单元悬空；
+        # 所以优先按 primitive_id 定位，ref 只作没有 id 时的兜底。
+        target = ({"id": part.primitive_id} if part.primitive_id
+                  else {"ref": part.ref})
         target["force"] = True
         part_recs, cid, err = _plan_delete_component(ctx, ir, target, ticket, idx)
         if err or not cid:
@@ -1074,12 +1237,12 @@ def _plan_delete_component(
 
 def _local_xy(part, x: float, y: float) -> tuple[float, float]:
     dx, dy = x - part.x, y - part.y
+    if part.mirror:
+        dx = -dx
     rad = math.radians(-(part.rotation or 0))
     cos_r, sin_r = math.cos(rad), math.sin(rad)
     lx = dx * cos_r - dy * sin_r
     ly = dx * sin_r + dy * cos_r
-    if part.mirror:
-        lx = -lx
     return lx, ly
 
 
@@ -1150,6 +1313,19 @@ def _next_ref(ir: SchematicIR, template_ref: str) -> str:
     return f"{prefix}{max(nums, default=0) + 1}"
 
 
+def _flag_std_base(net: str) -> float:
+    """标准电源/接地旗标在 rotation=0 时的原生延伸方向（地朝下 270°、电源朝上 90°）。"""
+    return 270.0 if is_gnd(net) else 90.0
+
+
+def _flag_base_angle(flag_part) -> float | None:
+    """读取旗标符号文档里引脚的原生旋转角（0=+X, 90=+Y, 180=-X, 270=-Y）。"""
+    pins = getattr(flag_part, "pins", None) or []
+    if pins and getattr(pins[0], "rotation", None) is not None:
+        return float(pins[0].rotation) % 360.0
+    return None
+
+
 def _plan_add_flag(
     project: Project,
     ctx: PageContext,
@@ -1178,7 +1354,16 @@ def _plan_add_flag(
             f"若 {template_name!r} 并非电源网，请改用网名标签"
             "（避开 VCC/VDD/GND/VREF 等字样）"
         )
-    template = next((f for f in flags if f.page == region.page), flags[0])
+    net_hint = str(raw.get("net") or template_name).strip()
+    std_base = _flag_std_base(net_hint)
+
+    def _tmpl_rank(f) -> tuple[int, int]:
+        base = _flag_base_angle(f)
+        non_std = 0 if (base is None or abs((base - std_base) % 360.0) < 1e-6) else 1
+        other_page = 0 if f.page == region.page else 1
+        return (non_std, other_page)
+
+    template = min(flags, key=_tmpl_rank)
     try:
         x = float(raw.get("x"))
         y = float(raw.get("y"))
@@ -1207,22 +1392,41 @@ def _plan_add_flag(
     comp_payload = dict(component)
     comp_payload["x"] = x
     comp_payload["y"] = y
-    comp_payload["rotation"] = float(raw.get("rotation", template.rotation) or 0)
-    comp_payload["isMirror"] = bool(raw.get("mirror", template.mirror))
+    base_angle = _flag_base_angle(template)
+    if raw.get("rotation") is not None:
+        std_rot = float(raw.get("rotation") or 0) % 360.0
+        if base_angle is not None:
+            actual_rot = (std_rot + std_base - base_angle) % 360.0
+        else:
+            actual_rot = std_rot
+        actual_mirror = bool(raw.get("mirror", False))
+    else:
+        actual_rot = float(template.rotation or 0) % 360.0
+        actual_mirror = bool(raw.get("mirror", template.mirror))
+    comp_payload["rotation"] = actual_rot
+    comp_payload["isMirror"] = actual_mirror
     comp_payload["zIndex"] = zbase
     recs = [record_line("COMPONENT", ticket, new_comp_id, comp_payload)]
 
+    eff_base = base_angle if base_angle is not None else std_base
+    target_dir = (eff_base + actual_rot) % 360.0
     for (typ, ident), payload in src_ctx.state.items():
         if not isinstance(payload, dict) or payload.get("parentId") != template.primitive_id:
             continue
         child = dict(payload)
         child["parentId"] = new_comp_id
+        key = str(child.get("key") or "")
         if child.get("x") is not None and child.get("y") is not None:
             dx, dy = _local_xy(template, float(child["x"]), float(child["y"]))
-            rx, ry = transform_point(dx, dy, 0, 0, comp_payload["rotation"], comp_payload["isMirror"])
+            rx, ry = transform_point(dx, dy, 0, 0, actual_rot, actual_mirror)
             child["x"] = x + rx
             child["y"] = y + ry
-        key = str(child.get("key") or "")
+        if child.get("rotation") is not None and key in ("Name", "Global Net Name"):
+            if abs(target_dir - 90.0) < 1e-6 or abs(target_dir - 270.0) < 1e-6:
+                child["rotation"] = 0
+            else:
+                delta = actual_rot - float(template.rotation or 0)
+                child["rotation"] = int(round((float(child["rotation"]) + delta) % 180.0)) % 180
         if key in ("Name", "Global Net Name"):
             child["value"] = net
         elif key == "Unique ID":
@@ -1278,14 +1482,44 @@ def _plan_add_wire(
             )
         )
     if net:
-        mid = ((points[0][0] + points[1][0]) / 2, (points[0][1] + points[1][1]) / 2)
+        # 扇出 stub（单脚端口 / 网名标签）：points[0] 为引脚端、points[1] 为外伸端。
+        # 使用立创 EDA 原生对齐枚举让网名远离引脚向外生长，避免芯片左侧引脚的网名向右压住芯片本体。
+        p0, p1 = points[0], points[1]
+        if raw.get("stub") and len(points) == 2:
+            dx_w, dy_w = p1[0] - p0[0], p1[1] - p0[1]
+            if abs(dx_w) >= abs(dy_w):
+                off = min(4.0, abs(dx_w) * 0.4)
+                if dx_w < 0:
+                    tx, ty, trot, talign = p0[0] - off, p0[1], 0, "RIGHT_BOTTOM"
+                else:
+                    tx, ty, trot, talign = p0[0] + off, p0[1], 0, "LEFT_BOTTOM"
+            else:
+                off = min(4.0, abs(dy_w) * 0.4)
+                if dy_w > 0:
+                    tx, ty, trot, talign = p0[0], p0[1] + off, 90, "LEFT_BOTTOM"
+                else:
+                    tx, ty, trot, talign = p0[0], p0[1] - off, 90, "RIGHT_BOTTOM"
+        else:
+            # 普通直连导线：挑最长段（优先水平段）中点居中标注
+            best_seg = max(
+                zip(points, points[1:]),
+                key=lambda s: (
+                    1 if abs(s[0][1] - s[1][1]) < 1e-6 else 0,
+                    abs(s[1][0] - s[0][0]) + abs(s[1][1] - s[0][1]),
+                ),
+            )
+            sa, sb = best_seg
+            tx = (sa[0] + sb[0]) / 2.0
+            ty = (sa[1] + sb[1]) / 2.0
+            trot = 0 if abs(sa[1] - sb[1]) < 1e-6 else 90
+            talign = "CENTER_BOTTOM"
         recs.append(
             record_line(
                 "ATTR", ticket, new_id(f"{wire_id}:net"),
                 {
-                    "x": mid[0], "y": mid[1], "rotation": 0,
+                    "x": tx, "y": ty, "rotation": trot,
                     "color": None, "fontFamily": None, "fontSize": None,
-                    "fontWeight": None, "italic": None, "underline": None, "align": None,
+                    "fontWeight": None, "italic": None, "underline": None, "align": talign,
                     "value": net, "keyVisible": False, "valueVisible": True,
                     "key": "NET", "fillColor": None, "parentId": wire_id,
                     "zIndex": 3, "yAxisDirection": "up",
@@ -1443,6 +1677,14 @@ def apply_edits(project: Project, plan: EditPlan, cards_dir: str, bom_mode: str 
                     f"rot={part.rotation:g}，期望 ({want['x']:g},{want['y']:g}) "
                     f"rot={want['rotation']:g}"
                 )
+        # 5b) 原地旋转的器件（旗标）必须到了目标角度
+        for cid, want_rot in plan.expected_rotations.items():
+            part = next((p for p in after_ir.parts if p.primitive_id == cid), None)
+            if part is None:
+                raise RuntimeError(f"旋转后器件消失：{cid}")
+            if abs((part.rotation or 0) - want_rot) > 0.01:
+                raise RuntimeError(
+                    f"{part.ref or cid} 未旋转到 {want_rot:g}°：实际 {part.rotation:g}°")
         # 6) 被删除导线必须从 IR 里消失
         surviving = {w.id for w in after_ir.wires}
         for wire_id in plan.expected_wire_deletes:

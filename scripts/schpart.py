@@ -1,11 +1,21 @@
-"""自动一级分区：给没有手画 RECT 框的原理图做功能分割（默认只推断不写）。
+"""自动一级分区与功能区拆分规划。
+
+传统模式：给没有手画 RECT 框的原理图做功能分割（默认只推断不写）。
 
     python scripts/schpart.py "<工程.eprj3>" --page Schematic1/P1
     python scripts/schpart.py "<工程.eprj3>" --page Schematic1/P1 --json parts.json
     python scripts/schpart.py "<工程.eprj3>" --page Schematic1/P1 --apply --yes
 
-``--apply`` 只有在各分区包围盒互不重叠、且页上没有已有分区框时才会写
-RECT + 标签 TEXT；重叠会拒绝并列出冲突，需要先按分区重排。
+功能区拆分规划（只读，不写工程）：
+
+    python scripts/schpart.py "<工程.eprj3>" --plan --page Schematic1/P5 \\
+        --region "2019 电赛综合测评：NE555 信号源 + LM324 信号处理"
+    python scripts/schpart.py "<工程.eprj3>" --plan --page Schematic1/P5 --json split.json
+
+``--plan`` 判断一个现有分区（或整页）是否应拆成多个一级分区，输出候选一级区
+（成员、端口、布局策略、信号流）及拆分理由，供模型决定下一步。
+``--apply`` 只作用于传统推断模式：各分区包围盒互不重叠、且页上没有已有分区框
+时才会写 RECT + 标签 TEXT；重叠会拒绝并列出冲突，需要先按分区重排。
 """
 
 from __future__ import annotations
@@ -20,6 +30,48 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "scr
 from schir import Project, build_ir                          # noqa: E402
 from schir.autopart import infer_partitions, overlapping_pairs  # noqa: E402
 from schir.edit import apply_edits, plan_edits              # noqa: E402
+from schir.funcpart import layout_primary_bboxes, plan_primary_partitions  # noqa: E402
+
+
+def _print_primary_plan(plan) -> None:
+    scope = plan.get("scope") or {}
+    if scope.get("kind") == "region":
+        where = f"{scope.get('region_label')} ({scope.get('region_id')})"
+    else:
+        where = "整页"
+    print(f"功能区拆分规划：{plan.get('page')} · {where}")
+    decision = plan.get("decision", "")
+    label = {"split": "建议拆分", "keep": "保持一个一级分区",
+             "review": "需要人工确认"}.get(decision, decision)
+    print(f"结论：{label}（decision={decision}，置信度 {plan.get('confidence')}）")
+    for reason in plan.get("reasons") or []:
+        print(f"  · {reason}")
+    print("候选一级分区：")
+    for p in plan.get("primary_partitions") or []:
+        print(f"  [{p['id']}] {p['label']}  kind={p['kind']} domain={p['domain']} "
+              f"policy={p['layout_policy']}")
+        print(f"      成员({len(p['members'])}): {' '.join(p['members'])}")
+        ports = p.get("ports") or []
+        named_sig = [x["net"] for x in ports
+                     if x["kind"] in ("signal", "reference")]
+        if named_sig:
+            print(f"      信号/参考端口: {', '.join(named_sig)}")
+        power = [x["net"] for x in ports if x["kind"] in ("power", "ground")]
+        if power:
+            print(f"      电源端口: {', '.join(power)}")
+        flow = p.get("signal_flow")
+        if flow and flow.get("main_chain"):
+            print(f"      信号链主路径: {' → '.join(flow['main_chain'])}")
+        for ev in p.get("evidence") or []:
+            if "同一物理芯片" in ev or "信号流" in ev:
+                print(f"      - {ev}")
+    print("叶子功能块：")
+    for leaf in plan.get("leaf_blocks") or []:
+        print(f"  - {leaf['label']} [{leaf['kind']}] units={'/'.join(leaf['units'])} "
+              f"members={' '.join(leaf['members'])}")
+    cov = plan.get("coverage") or {}
+    if cov.get("unassigned_refs"):
+        print(f"未覆盖器件：{' '.join(cov['unassigned_refs'])}")
 
 
 def _emit_json(path: str, parts, overlaps) -> None:
@@ -33,15 +85,156 @@ def _emit_json(path: str, parts, overlaps) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="自动一级分区（默认只推断）")
+    ap = argparse.ArgumentParser(description="自动一级分区与功能区拆分规划")
     ap.add_argument("project", help="工程索引 .eprj3")
     ap.add_argument("--page", required=True, help="图页 key，如 Schematic1/P1")
-    ap.add_argument("--json", help="把推断结果写为 JSON")
+    ap.add_argument("--region", help="功能区拆分规划：限定现有的一级分区（label 或 id）")
+    ap.add_argument("--plan", action="store_true",
+                    help="只输出功能区一级分区拆分规划（只读）")
+    ap.add_argument("--split-apply", action="store_true",
+                    help="配合 --plan --yes：删除页面旧大框与旧导线/旗标，按功能规划写入多个新一级分区框（保留既有器件）")
+    ap.add_argument("--emit-specs", help="配合 --plan：将每个新一级分区的纯网表 spec_*.json 导出到指定目录")
+    ap.add_argument("--canvas", help="可选画布范围 x1,y1,x2,y2（默认 15,180,1160,815）")
+    ap.add_argument("--json", help="把输出写为 JSON")
     ap.add_argument("--apply", action="store_true", help="把分区写成 RECT 框")
     ap.add_argument("--yes", action="store_true")
     args = ap.parse_args()
 
+    if args.apply and args.plan:
+        print("--plan 是只读规划，不能同时使用 --apply（若要执行一级分区拆分请用 --plan --split-apply --yes）。", file=sys.stderr)
+        return 2
+    if args.split_apply and not args.plan:
+        print("--split-apply 需要配合 --plan 使用。", file=sys.stderr)
+        return 2
+    if args.region and not args.plan:
+        print("--region 需要配合 --plan 使用。", file=sys.stderr)
+        return 2
+
     project = Project.open(args.project)
+    if args.plan:
+        try:
+            plan = plan_primary_partitions(project, args.page, region_ref=args.region)
+        except ValueError as exc:
+            print(f"功能区拆分规划失败：{exc}", file=sys.stderr)
+            return 2
+        ir = build_ir(project)
+        parts_list_by_ref: dict[str, list] = {}
+        for pt in ir.real_parts:
+            if pt.page == args.page:
+                parts_list_by_ref.setdefault(pt.ref, []).append(pt)
+        parts_by_ref = {ref: plist[0] for ref, plist in parts_list_by_ref.items()}
+        if args.canvas:
+            canvas = tuple(float(v) for v in args.canvas.split(","))
+        else:
+            canvas = (15.0, 180.0, 1160.0, 815.0)
+        bboxes = layout_primary_bboxes(plan, canvas, parts_by_ref)
+        for p in plan.get("primary_partitions") or []:
+            if p["id"] in bboxes:
+                p["bbox"] = bboxes[p["id"]]
+        _print_primary_plan(plan)
+        if bboxes:
+            print("规划一级分区框：")
+            for p in plan.get("primary_partitions") or []:
+                bb = p.get("bbox")
+                if bb:
+                    print(f"  [{p['id']}] {p['label']:24s} bbox={bb} ({bb[2]-bb[0]:g}x{bb[3]-bb[1]:g})")
+        if args.json:
+            with open(args.json, "w", encoding="utf-8", newline="\n") as fh:
+                json.dump(plan, fh, ensure_ascii=False, indent=2)
+                fh.write("\n")
+            print(f"已写 {args.json}")
+        if args.emit_specs:
+            from schir.conn import solve as _solve_conn
+            nl = _solve_conn(ir, project.universal)
+            pin_to_net: dict[str, str] = {}
+            for nn, eps in nl.nets.items():
+                for ep in eps:
+                    pin_to_net[ep] = nn
+            for uidx, eps in enumerate(nl.unnamed):
+                if len(eps) < 2:
+                    continue
+                for ep in eps:
+                    pin_to_net[ep] = f"AUTO_N{uidx + 1}"
+            os.makedirs(args.emit_specs, exist_ok=True)
+            for p in plan.get("primary_partitions") or []:
+                members = list(p.get("members") or [])
+                p_nets: dict[str, list[str]] = {}
+                for ref in members:
+                    for part in parts_list_by_ref.get(ref, ()):
+                        for pin in part.pins:
+                            nn = pin_to_net.get(f"{ref}-{pin.number}", "")
+                            if nn:
+                                p_nets.setdefault(nn, []).append(f"{ref}.{pin.number}")
+                has_multi_unit = any(len(parts_list_by_ref.get(r, ())) > 1 for r in members)
+                spec_obj = {
+                    "page": args.page,
+                    "region": p["label"],
+                    "layout_mode": "rebuild" if has_multi_unit else "existing",
+                    "components": [
+                        ({"ref": r, "template": r} if has_multi_unit else {"ref": r, "existing": True})
+                        for r in members
+                    ],
+                    "nets": {k: sorted(set(v)) for k, v in sorted(p_nets.items())},
+                }
+                slug = f"{args.page.split('/')[-1]}_{p['id']}"
+                out_p = os.path.join(args.emit_specs, f"spec_{slug}.json")
+                with open(out_p, "w", encoding="utf-8", newline="\n") as fh:
+                    json.dump(spec_obj, fh, ensure_ascii=False, indent=2)
+                    fh.write("\n")
+                print(f"已导出分区 spec：{out_p}")
+        if args.split_apply:
+            if not args.yes:
+                print("需要 --yes 才会执行一级分区拆框写入", file=sys.stderr)
+                return 2
+            if plan.get("decision") != "split":
+                print(f"当前页规划结论为 {plan.get('decision')}，无需拆框。")
+                return 0
+            ops: list[dict] = []
+            # 1) 删除旧大框（force=True 保留所有既有器件），2) 删除整页旧导线（防止跨新框残留）；
+            # 注意：不在此处删光旧旗标，保留 AGND/VDD_LDO/VCC 等页面专属旗标模板供各分区 schdesign 克隆，
+            # 各分区重排时 _flags_to_drop 会自动清理并重放。
+            for r in ir.regions:
+                if r.page == args.page:
+                    ops.append({"op": "remove_region", "region": r.id, "force": True})
+            for w in ir.wires:
+                if w.page == args.page:
+                    ops.append({"op": "delete_wire", "wire": w.id})
+            # 3) 清理落在所有新分区框之外（缝隙/旧边界外）的旧旗标，但每种网名全工程至少保底留 1 个作克隆模板
+            new_boxes = [
+                tuple(float(v) for v in p["bbox"])
+                for p in (plan.get("primary_partitions") or [])
+                if p.get("bbox")
+            ]
+            flag_counts: dict[str, int] = {}
+            for fl in ir.flags:
+                flag_counts[fl.value] = flag_counts.get(fl.value, 0) + 1
+            for fl in ir.flags:
+                if fl.page != args.page:
+                    continue
+                in_any = any(
+                    bx1 <= fl.x <= bx2 and by1 <= fl.y <= by2
+                    for bx1, by1, bx2, by2 in new_boxes
+                )
+                if not in_any and flag_counts.get(fl.value, 0) > 1:
+                    ops.append({"op": "delete_component", "id": fl.primitive_id})
+                    flag_counts[fl.value] -= 1
+            # 4) 写入规划好的多个不重叠一级分区框
+            for p in plan.get("primary_partitions") or []:
+                bb = p.get("bbox")
+                if bb:
+                    ops.append({"op": "add_region", "label": p["label"], "bbox": list(bb)})
+            eplan = plan_edits(project, {"page": args.page, "operations": ops})
+            if eplan.errors:
+                print("拆框计划错误：", file=sys.stderr)
+                for e in eplan.errors[:10]:
+                    print("  -", e, file=sys.stderr)
+                return 1
+            cards = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schir", "cards")
+            res = apply_edits(Project.open(args.project), eplan, cards, keep_on_error=True)
+            print("拆框写入成功" if res.ok else f"拆框写入失败：{getattr(res, 'error', '')}")
+            return 0 if res.ok else 1
+        return 0
+
     parts = infer_partitions(project, args.page)
     overlaps = overlapping_pairs(parts)
     print(f"页 {args.page}：推断 {len(parts)} 个一级分区")

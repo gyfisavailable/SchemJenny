@@ -89,12 +89,15 @@ AI：选模板 + 把器件分配到具名槽位（谁在哪个槽）
 | `chip_core` | `chip` | 主芯片居中，其余组围着它拼装 | slots |
 | `chip_container` | `chip` + `children` | **芯片容器**：外围子块按信号脚所在侧自动分配，优先级抢占 + 就近降级 | chip_container |
 | `chip_container_below` | `chip` + `children` | 同上，但只接电源的子块统一放到芯片正下方 | chip_container |
+| `opamp` | `amp` + `children` | **运放通用容器**（参照手工模板页）：运放居中，子块用 `at` 占位（in+/in-/shunt+/shunt-/feedback/out/v+ /v-/left/right/above/below），每个位置可套串并联等任意模板 | opamp |
+| `series_parallel` | 无（只有 `members` 即可） | 通用两脚件串并联网络：按网表推导拓扑，入口/出口可用 `source`/`sink` 指定，也用于 opamp 的子块 | series_parallel |
 | `crystal_2pin` | `xtal`(series)、`cap`(shunt, repeat) | **两脚无源晶振 Pi 网络**：晶振横放居中，负载电容竖放两侧、GND 朝下 | series_parallel |
 | `osc_4pin_passive` | `xtal`、`cap`(repeat) | **四脚无源晶振**：2 电极脚各带一颗负载电容到 GND，2 外壳地脚各自接地 | osc_4pin_passive |
 | `osc_4pin_active` | `osc`、`cap`(可选)、`series`(可选) | **四脚有源晶振**：左 VCC(+去耦电容)/EN，右 OUT(+源端匹配电阻)/GND | osc_4pin_active |
 | `reset_block` | `pullup`、`button`、`cap` | **串并联复合**：R 串在电源与 NRST 之间，SW 与 C 在 NRST 与 GND 之间并联 | series_parallel |
 | `led_branch` | `resistor`、`led` | 限流电阻在上、LED 在下，电源朝上、GND 朝下 | slots |
-| `decoupling_row` | `cap`(repeat) | 去耦电容一排，电源朝上、GND 朝下 | slots |
+| `decoupling_row` | `cap`(repeat) | 去耦电容一排，电源朝上、GND 朝下（默认远置芯片下方留出信号走廊） | slots |
+| `diff_filter` | 无（只给 `members`） | 差分跨接 + 对地滤波（如 ADC 基准 `REFH/REFL` 跨接并联电容 + 两侧对地横放电容，左右侧自动镜像） | diff_filter |
 | `header_pins_left` | `pins` | 排针引脚朝左（放分区右侧，引脚朝内） | slots |
 | `header_pins_right` | `pins` | 排针引脚朝右（放分区左侧，引脚朝内） | slots |
 | `ldo_3pin` | `regulator`、`cin`、`cout` | 三端稳压，输入/输出电容分列两侧 | slots |
@@ -156,6 +159,7 @@ def _layout_bridge(ctx: SolveContext) -> Fragment: ...
 | `slots`（默认） | 模板里的槽位坐标 / `after`+`side` 相对关系 | 芯片、排针、去耦排、晶振 |
 | `series_parallel` | 从**网表**推串并联树，按引脚级对齐 | 复位、分压、RC 滤波、LED 支路 |
 | `bridge_4arm` | 从**网表**推四臂桥角色，摆成矩形 | 惠斯通电桥、整流桥、H 桥 |
+| `opamp` | 运放单元居中，子块按 `at` 指定位置（输入串联/分路、反馈、输出串联、电源） | 单运放 / 双、四运放的每个单元 |
 
 ## bridge_4arm：四臂桥
 
@@ -362,7 +366,7 @@ OSC_IN ──┬──[Y]──┬── OSC_OUT      ← 两条接口线各自�
 实测效果：晶振在左上角独立成排（`175~305, 770~785`），距芯片约 350 单位；
 芯片侧只剩两条带 `OSC_IN` / `OSC_OUT` 标签的短 stub，不再有跨越全图的绕线。
 
-> 远距离连接**必须**走网名：跨组超过 `CROSS_GROUP_SPAN`（200）时布线器自动改用网名，
+> 远距离连接**必须**走网名：跨组超过 `CROSS_GROUP_SPAN`（`40.0`）时布线器自动改用网名，
 > 这也是这里想要的结果 —— 单独成区的电路不该用长导线硬连。
 
 ## 四脚晶振：无源与有源是两种拓扑
@@ -493,6 +497,219 @@ S/P 布局在 `walk` 和 `place` 两个阶段都改成**按 cur_net 贪心挑下
 `members` **仍然必填** —— 角色由网表推导，但"哪些器件参与这个组"是设计意图，
 网表里推不出来。
 
+## 运放通用模板：opamp
+
+运放电路都是"一个运放单元 + 挂在各引脚上的网络"：输入串联/分压/RC、反馈网络、
+输出串联/负载、电源去耦……把**运放本体**和**每个位置挂的子电路**分开处理，
+就能用同一个模板覆盖同相/反相放大、跟随器、积分/微分、有源滤波等大部分接法。
+
+模板的几何参照工程里手工画的 **《运放通用模板》** 页（`SGM5100_AIG`）：
+
+```text
+                ┌─ feedback（反馈网络，水平，跨接 OUT ↔ IN-）─┐
+                │                  V+                          │
+  in- ──[in-]──●── IN- ──┤opamp├── OUT ───[out]── VOUT
+  in+ ──[in+]──●── IN+ ──┤     ├── V-
+               │
+          shunt+（输入节点下方，竖直）
+```
+
+- 输入串联位在运放左侧、与对应输入脚同高，靠运放一侧的端口距引脚 `1.25·gap`；
+- 分路位竖直放在输入节点（输入脚左侧 `0.5·gap`）下方，顶端端口比输入脚低 `0.375·gap`；
+- 反馈位水平放在运放上方（中心在运放中心上方 `2·gap`），水平居中于运放；
+- 输出串联位在运放右侧、与输出脚同高，靠运放一侧的端口距引脚 `0.625·gap`；
+- `gap` 取模板 `side_gap`（默认 40），即输入串联位中心离运放中心 110、分路位 -60/-45、
+  反馈位 0/+80、输出串联位 +85——与手工模板页的偏移一致。
+
+`opamp` 模板是容器类：`slots` 只指定运放单元，具体电路写在 `children`，
+每个子块用 `at` 占位并套任意模板（最常用的是 `series_parallel`）：
+
+```json
+{
+  "label": "U1A 运放单元", "template": "opamp", "place": "center",
+  "slots": {"U1A": "amp"},
+  "children": [
+    {"label": "IN+ 串联", "template": "series_parallel", "at": "in+", "members": ["R10"]},
+    {"label": "IN- 串联", "template": "series_parallel", "at": "in-", "members": ["R11"]},
+    {"label": "IN+ 分路", "template": "series_parallel", "at": "shunt+", "members": ["R12"]},
+    {"label": "反馈网络", "template": "series_parallel", "at": "feedback", "members": ["R14"]},
+    {"label": "输出串联", "template": "series_parallel", "at": "out", "members": ["R13"]},
+    {"label": "电源去耦", "template": "series_parallel", "at": "v+", "members": ["C10"]}
+  ]
+}
+```
+
+`at` 的取值与含义：
+
+| at | 位置 | 对齐规则 |
+|---|---|---|
+| `in+` / `in-` | 运放左侧 | 输入串联位：靠运放一侧的端口与输入脚同高，端口距引脚 `1.25·gap` |
+| `shunt+` / `shunt-` | 输入节点下方 | 分路位：竖直，顶端端口落在输入脚左侧 `0.5·gap`、下方 `0.375·gap` |
+| `feedback` | 运放上方 | 反馈位：水平居中于运放中心，中心高 `2·gap`；左端口接 IN-、右端口接 OUT |
+| `out` | 运放右侧 | 输出串联位：靠运放一侧的端口与输出脚同高，端口距引脚 `0.625·gap` |
+| `v+` / `v-` | 运放上方 / 下方 | 电源位：与电源脚**同列**（去耦等） |
+| `left` / `right` / `above` / `below` | 纯方位兜底 | 子块只共享一个信号网时也沿该网对齐 |
+
+要点的实现：
+
+- **引脚角色靠引脚名识别**（`IN+` / `IN-` / `OUT` / `V+` / `V-`，兼容 `IN A+`、
+  `VINA-`、`VOUTA` 这类带通道后缀的写法）；名称不足以区分时按常见双/四运放脚序兜底；
+- **占位件可任意替换**：`in+/in-/shunt+/shunt-/feedback/out` 每个位置都接受任意子模板
+  （`series_parallel` / `decoupling_row` / 子 `opamp` 等），占位电阻可以换成电容、
+  串联 RC、并联网络或任何两脚件；
+- **`series_parallel` 子块自动定向**：输入/输出/反馈位自动改用 `axis="x"`（水平展开），
+  分路位保持 `axis="y"`（竖直）；未写 `source/sink` 时按子网络端点与运放实际网名补全，
+  反馈网络按手工画法取 **IN- → OUT** 方向；
+- **`at` 可省略**：按共享网推断——同时接 IN-/OUT 的为 `feedback`，只接 IN- 的为 `in-`，
+  只接 IN+ 的为 `in+`，只接 OUT 的为 `out`，只接 V+/V- 的为 `v+`/`v-`；
+- 同一位置可写多个子块（如 `in-` 同时挂输入串联与分路），按精确位置优先、冲突时就近避让；
+- 组间拼装按 `place` 决定整组落位；多个运放组在分区里按 left/right/above/below 排开。
+
+**一键生成脚本 `scripts/schopamp.py`**：把上面的 spec 写成 JSON（`units[]` 描述每个
+运放单元：`ref` + `unit` + `as` + `place` + `children`；`components[]` 描述外围件；
+`nets` 是网络表），脚本负责 `opamp` 模板布局 → `router.route` 布线 → 生成 schemedit
+操作 → `set_attr`/写入，默认 dry-run。`rebuild: true` 时先 `clear_region` 再重建；
+多单元器件克隆自工程里已有同型号单元（`opamp_template`），各单元共享 `opamp_unique_id`
+（可写单个字符串，或 `{"U31": "gge101", "U32": "gge102"}` 这样的 位号→UID 映射；
+都不写时按 页:位号 派生）。`groups[]` 可附加通用分组（如 `series_parallel` 的电源
+去耦组：`label/template/place/members/source/sink`）；`filters[]` 里写 `sk_filter` /
+`mfb_filter` 时，对应的运放单元在 `units[]` 里写 `"group": false`，`slots` 直接用
+布局期位号（`U31A`/`U31B`）。
+
+```bash
+python "<skill-dir>/scripts/schopamp.py" "<工程.eprj3>" --spec opamp_app.json
+python "<skill-dir>/scripts/schopamp.py" "<工程.eprj3>" --spec opamp_app.json --apply --yes
+```
+
+**运放上下翻转 `flip: true`**：组上写 `"flip": true`，运放符号做上下翻转
+（`rotation=180` + `mirror=true`：输入脚仍在左侧，**+/- 互换**）。翻转后模板自动跟换：
+
+- `in+`/`in-` 串联位跟着对应输入脚的 y 走；
+- `shunt+`/`shunt-` 从输入脚所在的一侧向外挂（原来 IN- 向上、IN+ 向下，翻后反过来）；
+- `feedback` 与 `v+`/`v-` 去耦位跟到 IN- / 电源脚所在一侧。
+
+```json
+{"label": "U2A 反相放大", "template": "opamp", "flip": true,
+ "slots": {"U2A": "amp"}, "children": [...]}
+```
+
+## 滤波器架构模板：sk_filter / mfb_filter
+
+不用手画，几何已内置；只需在 spec 里指定 `slots`（槽位→器件）和网表即可。
+两者都只接受两脚件放 `z1..` 槽（电阻/电容/电感/0Ω）。
+
+### Sallen-Key（SK，`template: "sk_filter"`）
+
+运放用**同相输入 IN+**。结构：`Vin —Z1— 节点A —Z2— IN+`，
+`Z3: IN+节点→GND/参考`，`Z4: 节点A→OUT`；可选增益网络 `rf (IN-→OUT)`、`rg (IN-→GND)`。
+低通时 Z1/Z2 用 R、Z3/Z4 用 C；高通把 R/C 对调即可，模板不改。
+**默认画法：同相端 `+` 在上、反相端 `-` 在下**（运放 `rotation=180 + mirror`，上下翻转）。
+组上显式写 `"flip": false` 可恢复 `+` 在下、`-` 在上。
+
+```json
+{"label": "SK 二阶低通", "template": "sk_filter", "place": "center",
+ "slots": {"U2B": "amp", "R1": "z1", "R2": "z2", "C1": "z3", "C2": "z4"},
+ "members": []}
+```
+
+槽位：`amp`（运放单元）、`z1`、`z2`、`z3`、`z4`（必填）、`rf`、`rg`（可选）。
+几何（相对运放中心，默认 `+` 在上；参照通用拓扑图）：输入链在 IN+ 行（`y=+10`）左侧
+（z2 中心 -90、z1 中心 -160）；**z3 从 IN+ 节点竖直向下挂 35（中心 `(-60, -25)`）**；
+**z4 横跨顶部**（中心 `(-75, +75.3)`，有 rf 时再向上让 15）。Z3 始终向下、Z4 始终在上方，
+不随 `flip` 换侧；`flip: false` 只把运放恢复为 `+` 在下、`-` 在上（输入链/反馈位仍在原处，
+IN- 所在一侧分路时 `rg` 自动避让）。
+上面的 z4 偏移对照 `SGM5100_AIG` 的 p3 页用户手工微调后的位置标定（`_SK_Z4_OFFSET`）。
+
+**单位增益跟随器回线（`wire_hints`）**：SK 的 `IN-` 与 `OUT` 同网（跟随器）时，
+模板给该网一条固定走线——从 OUT 向上、沿运放**上方**绕行
+（水平段 `y = max(amp.y + _SK_FOLLOWER_LOOP_RISE, body_top + 30.0)`，避开 3 脚运放三角本体），
+再沿 IN- 引脚的 x 列接入 IN-；若网络含落在运放水平跨度内的分支脚（如 `R709.1`），
+分支先水平引出到目标 x 列再竖直接入，避免穿体。路由器 `route(..., wire_hints=...)` 优先按给定
+折线直连（`Fragment.wire_hints` → `LayoutResult.wire_hints`；`design.py` 与 `schopamp.py` 均自动透传），
+不满足覆盖/避障检查时退回常规自动布线。
+
+### 多重反馈（MFB / Rauch，`template: "mfb_filter"`）
+
+运放用**反相输入 IN-**。结构：`Vin —Z1— 节点X —Z2— IN-`，
+`Z3: 节点X→OUT`，`Z4: 节点X→GND`，`Z5: IN-→OUT`。
+低通时 Z1/Z2/Z3 用 R、Z4/Z5 用 C；高通 R/C 对调。
+
+```json
+{"label": "MFB 二阶低通", "template": "mfb_filter", "place": "center", "flip": false,
+ "slots": {"U2A": "amp", "R3": "z1", "R4": "z2", "R5": "z3", "C3": "z4", "C4": "z5"}}
+```
+
+槽位：`amp`、`z1`、`z2`、`z3`、`z4`、`z5`（全部必填）。
+几何（对照 p3 页：输入链在 IN- 行左侧，z2 -90、z1 -160；z4 相对 **IN- 引脚** 中心偏移
+`(-88, -43)`（向下）；**z3 与 z2 同 x（中心 `(-90, +92)`，在 R612 正上方）**；
+**z5 竖直放在运放上方，轴线对齐运放 IN- 引脚（`x = in_n.x = amp.x - 40`）、中心
+`(-40, +72)`**——上边引脚（OUT 端）恰好落在 z3 水平轴线高度（`amp.y + 92 - 20 = amp.y + 72`），
+下边引脚（IN- 端）再向下接到 IN- 的横向导线。`rotation=90`：IN- 端在下、OUT 端在上；
+`flip: true` 时 `rotation=270`、移到运放下方 `(-40, -72)`，z3 同样 y 取反。
+对应常量 `_MFB_Z4_INN_OFFSET` / `_MFB_Z3_OFFSET` / `_MFB_Z5_OFFSET`。
+
+两个模板都已在 `SGM5100_AIG` 实工程 p3 页实测（SK + MFB 低通，同一颗 LM358 的两个
+单元）：布局 0 警告、布线 0 断脚、网表与期望一致。上述偏移量即对照该页用户手工微调
+后的元件位置标定，单测 `tests/test_filter_templates.py` 锁定；`flip` 也由单测覆盖。
+`schopamp.py` 的 `filters[]` 字段直接消费这两个模板（`"group": false` 的运放单元交给
+`filters` 摆放）。
+
+**多运放（双/四运放）**：LCEDA 里一颗双运放是同一符号的两个子部件
+（`LM358P8.1`、`LM358P8.2`，位号同为 U20、`Unique ID` 与业务属性相同），
+符号里带电源脚的通常只有 `.1` 单元。模板本身一次只摆一个**单元**：
+为每个单元各建一个 `opamp` 组，只把该单元自己的 `in+/in-/out` 和（若有）电源脚
+挂到对应位置即可。四运放 `LM324.1..4` 同理。布局时用临时的单元位号
+（如 `U20A`/`U20B`），写工程时再映射回位号 `U20` 并指定 `subPartName`。
+
+> 已实测（原工程 `SGM5100_AIG`）：按手工模板页的偏移摆位后，`in+`/`in-`/`shunt+`/
+> `feedback`/`out` 五个位置与手工画的 `R10`~`R14` 相对运放的偏移逐项一致（-110/-10、
+> -110/+10、-60/-45、0/+80、+85/0）；EDA 正常显示 U20.1 / U20.2，DRC 无
+> `INCONPARTATTR`/`DUP_DESIGNATOR`。
+
+## 多级级联：align_to —— 运放同高、级间直连导线
+
+多级运放（前级放大/滤波 → 后级…）可以**分级分别绘制**，再由组间拼装把前后级
+放到同一高度并直接连起来，信号通路成为一条直线：
+
+```json
+"layout_groups": [
+  {"label": "第1级 SK 低通", "template": "sk_filter", "place": "center",
+   "slots": {"U1A": "amp", "R1": "z1", "R2": "z2", "C1": "z3", "C2": "z4"}},
+  {"label": "第2级 SK 低通", "template": "sk_filter",
+   "align_to": "第1级 SK 低通", "align": "amp",
+   "slots": {"U1B": "amp", "R3": "z1", "R4": "z2", "C3": "z3", "C4": "z4"}}
+]
+```
+
+- **`align_to`**：参照组的 label（也可写 `cascade_after`）。该组整组放到参照组
+  右侧（间隙 = 组间 `GAP` = 60），并保持基准同高；
+- **`align`**：`amp`（默认）——让两组的运放本体同高；`ports` ——让两组共享的
+  信号网端口同高；
+- 支持链式：第 3 级 `align_to` 第 2 级即可；参照组必须已放置（`assemble` 按依赖
+  关系排队，找不到参照组时退回普通 `place` 并给出提示）；
+- 右边放不下时向右按 10 单位逐格找空位，仍放不下则退回通用避让并警告。
+
+`schopamp.py` 还会**自动识别级联**：spec 里按信号流顺序写组（`units[]`/`filters[]`），
+若前级运放的输出网出现在后级组里，就自动给后级加 `align_to` + `align: "amp"`，
+并把该级间网加入路由器 `direct_nets` —— 跨组也用**导线直连**而不是两个网名
+标签隔空相连（`route(..., direct_nets={...})`）。可写 `"cascade": false` 关闭自动。
+
+```json
+"filters": [
+  {"label": "第1级 SK 低通", "template": "sk_filter", "place": "center", "slots": {...}},
+  {"label": "第2级 SK 低通", "template": "sk_filter", "slots": {...}}
+]
+```
+
+上面的写法（不写 `align_to`）在 `schopamp.py` 里会自动识别成级联（两级的输出网
+`OUT1` 同时接到第 2 级输入电阻）。报告里的 `cascade` 字段列出识别到的级联链路
+（`from` / `to` / `net`）。手动 `templates.plan_layout` 调用不会自动识别，需显式写
+`align_to`。
+
+> 已实测（探针副本`级联演示`页）：两级 SK 低通由 `schopamp.py` 自动级联，相关单测
+> 全部通过；两级运放锚点 y 相同，`OUT1` 由一根导线从前级输出脚直连后级输入电阻
+> （1 个折点），布线 0 断脚、网表正确。
+
 ## 芯片容器：优先级抢占 + 就近降级
 
 `chip_container` 把芯片居中，外围子块按**信号脚所在的侧**自动分配。
@@ -540,7 +757,22 @@ S/P 布局在 `walk` 和 `place` 两个阶段都改成**按 cur_net 贪心挑下
 实测晶振和复位都挤在芯片左边时，复位的 NRST 要横穿晶振的线才能到芯片。
 改成空侧优先后，复位自动移到右侧，交叉立刻减少。
 
+### 小芯片直连（`wire_direct`）与径向直连（`radial`）
+
+大芯片（MCU / FPGA / ADC，脚数 > 16）的外围子块默认各自成桶，跨桶连接自动用网名标签；
+但对脚数少的小型功能 IC（如 NE555 / LDO / DC-DC，脚数 `<= 16`），满屏网名可读性反而差：
+
+- **`wire_direct: true`**（对 `<= 16` 脚小芯片**默认自动生效**，显式写 `false` 可关闭）：
+  芯片与全部子块共用父桶，组内信号网全部直接画导线；未显式写间距时默认收紧 `side_gap=30 / ring_gap=30`。
+- **子块 `"radial": true`**：用于大芯片容器里“顺着单个芯片引脚朝外放”的直连子块（如单脚滤波/耦合电容）；
+  非径向子块仍按 `child_label` 分桶走网名，而芯片到 `radial` 子块的信号网自动加入 `direct_nets` 画直连导线。
+
 ### 子块朝向：让**接口脚**贴着芯片
+
+- **3 脚电位器自动对齐与水平镜像**：`series_chain` 等步进槽位按**实际接线引脚轴线**对齐
+  （消除非对称 3 脚电位器按包围盒中心对齐产生的 7.5 单位折线）；当竖直放置的 3 脚电位器滑臂
+  背对运放或芯片时，`_face_tap_pins_horizontally` 只翻转三脚件的 `mirror`（按嘉立创 EDA
+  实测变换 $S_x \cdot R(\theta)$ 保持 `rotation` 与电源上/GND 下极性不变，不镜像同排两脚电阻）。
 
 子块的朝向由模板按**自身结构**定义，容器把它放到哪一侧是另一件事。
 两者不匹配就会出现「本该贴芯片的主体被推到最外侧」。
@@ -784,9 +1016,23 @@ Slot("cap", x=-70, y=40, rot=(90, 270), aim=(("gnd", "down"),), repeat=True)
 
 | 情况 | 处理 |
 |---|---|
-| 同网所有脚在同一个二级分区 | 整网画导线 |
-| 跨二级分区，且桶间距 ≤ 200 | 各组内部画导线，生成树把代表脚连起来 |
-| 跨二级分区，且桶间距 > 200 | **组内画导线，每组只挂一个网名标签** |
+| 同网所有脚在同一个二级分区（或开启 `wire_direct` / `direct_nets`） | 整网画导线 |
+| 跨二级分区，且桶间距 ≤ `CROSS_GROUP_SPAN`（`40.0`） | 各组内部画导线，生成树把代表脚连起来 |
+| 跨二级分区，且桶间距 > `CROSS_GROUP_SPAN`（`40.0`） | **组内画导线，每组只挂一个网名标签** |
+
+### 一级分区整体排布与纯网表自动推导
+
+- **整区全局居中（`_recenter_assembled`）**：多二级分区全部落位后，对无显式 `zone` / `keep`
+  的整体组合做一次刚体居中平移（对齐 0.5 网格），平衡上下左右留白，避免底部器件贴边迫使
+  最下方 `GND` 旗标横挤到侧面。
+- **长信号链多排并排换行（`_split_cascade_rows`）**：线性 `align_to` 级联链超出分区宽度（或 ≥4 级
+  单排间距被迫压到 `<20` 且两排高度充裕，或显式指定 `chain_max_per_row`）时，自动按最少排数
+  均衡拆成多排水平链路（上排左→右、下排左→右，如 4 级拆 2+2、6 级拆 3+3）。排内相邻级继续
+  进 `direct_nets` 直连，换行衔接处（`chain_row` 不同）自动用匹配网名标签。
+- **纯网表自动推导与质量评估（`scripts/schir/autoplan.py`）**：spec 省略 `layout_groups` 时，
+  `schdesign.py` 默认自动拆分多单元芯片并按网表拓扑推导运放级联 / 偏置分压 / 电位器竖链 /
+  小芯片容器模板（可用 `--dump-groups` 导出微调、`--no-auto-groups` 关闭），并在 dry-run
+  输出质量评级（A/B/C）与可执行优化建议。
 
 按桶拆而不是整网一刀切：NRST 有 4 个脚（复位组 R/C/SW 共节点 + 芯片 1 个）。
 整网退回网名要挂 4 个标签，组内本该直接短接的 3 个脚也变成各自贴名字；

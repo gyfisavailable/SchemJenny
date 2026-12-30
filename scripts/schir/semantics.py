@@ -252,9 +252,16 @@ def is_chip(part: Part) -> bool:
     """是否「主芯片」：位号 U/IC+数字（排针/连接器/二极管/海量阻容都不算）。
 
     不用 ``part_kind(part) == "ic"``：USB1（Type-C）这类位号会被引脚启发式
-    判成 ic；而且多单元芯片（同 ref 出现多次，如 ZYNQ 的 U7 单元）要按位号去重。
+    判成 ic；2 脚排针即便位号叫 ``U8``/``U10``（如 ``HX PZ2.54-1x2P``）也不算主芯片。
+    多单元芯片（同 ref 出现多次，如 ZYNQ 的 U7 单元）要按位号去重。
     """
-    return bool(_CHIP_REF.match((part.ref or "").upper().strip()))
+    ref = (part.ref or "").upper().strip()
+    if not _CHIP_REF.match(ref):
+        return False
+    val = f"{part.value or ''} {part.part_id or ''}".upper()
+    if len(part.pins) <= 2 and any(k in val for k in ("PZ2.54", "HEADER", "PINHEADER", "1X2", "2X1", "HDR")):
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------

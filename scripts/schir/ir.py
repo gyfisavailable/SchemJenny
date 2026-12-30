@@ -49,6 +49,9 @@ class Pin:
     #: 存原始定义值就绕过了这道舍入。
     local_x: float | None = None
     local_y: float | None = None
+    #: 引脚在符号定义里的原生旋转角（度，逆时针：0=+X, 90=+Y, 180=-X, 270=-Y）。
+    #: 电源/接地旗标据此判断符号原生延伸方向，以兼容嘉立创原生库与 AD 导入库。
+    rotation: float | None = None
 
     @property
     def xy(self) -> tuple[float, float]:
@@ -244,15 +247,16 @@ def transform_point(
 ) -> tuple[float, float]:
     """把符号内的相对引脚坐标变换到图页绝对坐标。
 
-    约定（实测校验）：先按 isMirror 镜像 x，再**逆时针**旋转 rotation 度，最后平移。
-    C10 校验：(-15,0) rot=270 -> (0,15)，加 (585,290) -> (585,305)，与 EDA API 一致。
+    约定（实测校验）：先**逆时针**旋转 rotation 度，再按 isMirror 镜像 x，最后平移
+    （等价于 ``S_x · R(θ)``）。C10 校验：(-15,0) rot=270 -> (0,15)，
+    加 (585,290) -> (585,305)，与 EDA API 一致。
     """
-    if mirror:
-        px = -px
     rad = math.radians(rotation)
     cos_r, sin_r = math.cos(rad), math.sin(rad)
     rx = px * cos_r - py * sin_r
     ry = px * sin_r + py * cos_r
+    if mirror:
+        rx = -rx
     return (ox + rx, oy + ry)
 
 
@@ -273,6 +277,7 @@ class _PinDef:
     number: str
     name: str
     pin_type: str | None
+    rotation: float | None = None
 
 
 def _build_part_pin_index(blocks: Iterable[logdoc.DocBlock]) -> dict[str, list[_PinDef]]:
@@ -315,6 +320,10 @@ def _build_part_pin_index(blocks: Iterable[logdoc.DocBlock]) -> dict[str, list[_
                 number=str(attrs.get("Pin Number", "")),
                 name=str(attrs.get("Pin Name", "")),
                 pin_type=attrs.get("Pin Type"),
+                rotation=(
+                    float(val["rotation"]) % 360.0
+                    if val.get("rotation") is not None else None
+                ),
             )
             pins.append(pindef)
             part_id = val.get("partId")
@@ -571,6 +580,7 @@ def _consume_page(
 
         if kind == "flag":
             # 电源旗标的连接点就是元件坐标本身（实测 24/24 落在导线顶点上）
+            flag_pin_rot = pin_defs[0].rotation if pin_defs else None
             pins = [
                 Pin(
                     number="1",
@@ -578,6 +588,7 @@ def _consume_page(
                     x=_round(ox),
                     y=_round(oy),
                     primitive_id=f"{ident}-1" if ident else "",
+                    rotation=flag_pin_rot,
                 )
             ]
         elif kind == "sheet":

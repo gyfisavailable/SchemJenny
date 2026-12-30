@@ -21,7 +21,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .conn import Netlist, solve
-from .geom import exit_dirs, inward_rotation, two_terminal_exits
+from .geom import body_bbox, exit_dirs, inward_rotation, two_terminal_exits
 from .ir import Part, Pin, Region, SchematicIR, build_ir, region_size_for_pins, transform_point
 from .patterns import Pattern, detect_patterns, pattern_map, is_gnd, is_power, flag_rotation
 from .project import Project
@@ -53,6 +53,12 @@ class DesignComponent:
     library: dict[str, Any] | None = None
     existing: bool = False
     priority: int = 0
+    #: 内部布局用临时位号时，写回工程使用的最终位号（多单元器件共用同一最终位号）。
+    final_ref: str = ""
+    #: 模板的多单元 part_id（如 LM324_C2829425.2）；空串表示普通/首单元。
+    template_part_id: str = ""
+    #: 多单元芯片共享的 Unique ID，写回时原样传给 edit.add_component。
+    unique_id: str = ""
 
 
 @dataclass
@@ -76,6 +82,10 @@ class DesignPlan:
     errors: list[str] = field(default_factory=list)
     #: 分区规范校验结果（结构化，见 partition_rules.validate_spec_partitions）
     partition_issues: list[dict[str, Any]] = field(default_factory=list)
+    #: 纯网表自动推导出的二级分组（空列表表示未启用或使用手工 layout_groups）
+    auto_layout_groups: list[dict[str, Any]] = field(default_factory=list)
+    #: dry-run 布局/布线质量评估（评级、指标与可执行优化建议）
+    quality: dict[str, Any] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -133,12 +143,12 @@ def _local_offset(part: Part, pin) -> tuple[float, float]:
     if lx0 is not None and ly0 is not None:
         return lx0, ly0
     dx, dy = pin.x - part.x, pin.y - part.y
+    if part.mirror:
+        dx = -dx
     rad = math.radians(-(part.rotation or 0))
     cos_r, sin_r = math.cos(rad), math.sin(rad)
     lx = dx * cos_r - dy * sin_r
     ly = dx * sin_r + dy * cos_r
-    if part.mirror:
-        lx = -lx
     return lx, ly
 
 
@@ -1363,10 +1373,52 @@ def _pin_dir(comp: DesignComponent, number: str) -> tuple[float, float]:
         return (1.0, 0.0)
     dx, dy = _local_offset(comp.part, pin)
     rx, ry = transform_point(dx, dy, 0, 0, comp.rotation, comp.mirror)
-    # 多脚芯片的侧边引脚必须水平出线；否则四角引脚会按 dy 判成上下，
-    # stub 可能穿过相邻电源脚造成 +3V3/GND 短路。
-    if len(comp.part.pins) >= 8 and abs(rx) >= 30:
-        return (1.0 if rx > 0 else -1.0, 0.0)
+    if len(comp.part.pins) >= 2:
+        all_pts = [
+            transform_point(*_local_offset(comp.part, p), 0, 0, comp.rotation, comp.mirror)
+            for p in comp.part.pins
+        ]
+        all_rx = [pt[0] for pt in all_pts]
+        all_ry = [pt[1] for pt in all_pts]
+        min_x, max_x = min(all_rx), max(all_rx)
+        min_y, max_y = min(all_ry), max(all_ry)
+        # 单排排针/连接器（如 1x20、1x4、1x2）：引脚共线且偏离符号原点，
+        # 必须垂直于引脚排朝外扇出，绝不能顺着引脚排朝上下走线。
+        if max_x - min_x <= 1e-6:
+            perp = sum(all_rx)
+            if abs(perp) > 1e-6:
+                return (1.0 if perp > 0 else -1.0, 0.0)
+        elif max_y - min_y <= 1e-6:
+            perp = sum(all_ry)
+            if abs(perp) > 1e-6:
+                return (0.0, 1.0 if perp > 0 else -1.0)
+        # 双排排针或双侧多脚器件（全部引脚落在左右两列或上下两行）
+        if len(comp.part.pins) >= 4:
+            if (max_x - min_x >= 10.0
+                    and all(abs(px - min_x) <= 0.5 or abs(px - max_x) <= 0.5 for px in all_rx)):
+                return (-1.0, 0.0) if abs(rx - min_x) <= 0.5 else (1.0, 0.0)
+            if (max_y - min_y >= 10.0
+                    and all(abs(py - min_y) <= 0.5 or abs(py - max_y) <= 0.5 for py in all_ry)):
+                return (0.0, -1.0) if abs(ry - min_y) <= 0.5 else (0.0, 1.0)
+        # 多脚芯片的侧边引脚必须水平出线；按引脚包围盒几何中心（而非符号原点）
+        # 计算横向偏移，避免原点偏置的芯片（如 SGM5100 左脚 lx=-20、右脚 lx=+70）
+        # 把一整列左侧引脚误判为上下出线。
+        if len(comp.part.pins) >= 8:
+            if max_x - min_x >= 40.0:
+                if abs(rx - min_x) <= 0.5:
+                    return (-1.0, 0.0)
+                if abs(rx - max_x) <= 0.5:
+                    return (1.0, 0.0)
+                if abs(ry - min_y) <= 0.5:
+                    return (0.0, -1.0)
+                if abs(ry - max_y) <= 0.5:
+                    return (0.0, 1.0)
+            cx = (min_x + max_x) / 2.0
+            cy = (min_y + max_y) / 2.0
+            rx_c, ry_c = rx - cx, ry - cy
+            if abs(rx_c) >= abs(ry_c):
+                return (1.0 if rx_c > 0 else -1.0, 0.0)
+            return (0.0, 1.0 if ry_c > 0 else -1.0)
     if abs(rx) >= abs(ry):
         return (1.0 if rx > 0 else -1.0, 0.0)
     return (0.0, 1.0 if ry > 0 else -1.0)
@@ -1433,19 +1485,58 @@ def _wires_to_drop(ir: SchematicIR, page: str, refs: set[str],
         for pin in part.pins:
             pin_xy.add((round(pin.x, 3), round(pin.y, 3)))
 
-    drop: list[str] = []
-    blocked: list[str] = []
-    for wire in ir.wires:
-        if wire.page != page:
-            continue
-        touched = {(round(x, 3), round(y, 3)) for x, y in wire.vertices} & pin_xy
-        if not touched:
-            continue
-        outside = [v for v in wire.vertices if not region.contains(v[0], v[1])]
-        if outside:
-            blocked.append(f"{wire.id}（{len(outside)} 个顶点在分区外）")
-        else:
-            drop.append(wire.id)
+    # 若 refs 覆盖了该分区内全部真实器件，属于整区重排：分区内所有旧导线（含此前
+    # 残留的悬空旧总线/主干段）都应清理，避免叠在新走线上。
+    region_real_refs = {
+        p.ref for p in ir.parts
+        if p.page == page and p.is_real and region.contains(p.x, p.y)
+    }
+    full_region_relayout = bool(region_real_refs) and region_real_refs.issubset(refs)
+
+    page_wires = [w for w in ir.wires if w.page == page]
+    wire_verts = {
+        w.id: {(round(x, 3), round(y, 3)) for x, y in w.vertices}
+        for w in page_wires
+    }
+    wire_inside = {
+        w.id: all(region.contains(v[0], v[1]) for v in w.vertices)
+        for w in page_wires
+    }
+
+    drop_ids: set[str] = set()
+    blocked_ids: set[str] = set()
+    if full_region_relayout:
+        for w in page_wires:
+            if not wire_verts[w.id]:
+                continue
+            if wire_inside[w.id]:
+                drop_ids.add(w.id)
+            elif wire_verts[w.id] & pin_xy:
+                blocked_ids.add(w.id)
+    else:
+        # 局部重排：沿分区内导线顶点做 BFS 传播，连带清掉与被移器件/旧旗标相连的
+        # 中间主干/电源竖总线，同时不碰未移动器件的连线。
+        frontier = set(pin_xy)
+        changed = True
+        while changed:
+            changed = False
+            for w in page_wires:
+                if w.id in drop_ids or w.id in blocked_ids:
+                    continue
+                if not (wire_verts[w.id] & frontier):
+                    continue
+                if wire_inside[w.id]:
+                    drop_ids.add(w.id)
+                    frontier.update(wire_verts[w.id])
+                    changed = True
+                else:
+                    blocked_ids.add(w.id)
+
+    drop = [w.id for w in page_wires if w.id in drop_ids]
+    blocked = [
+        f"{w.id}（{sum(1 for v in w.vertices if not region.contains(v[0], v[1]))} 个顶点在分区外）"
+        for w in page_wires if w.id in blocked_ids
+    ]
     return drop, blocked
 
 
@@ -1467,6 +1558,122 @@ def _flags_to_drop(ir: SchematicIR, page: str, region: Region) -> list[str]:
             continue
         out.append(part.primitive_id)
     return out
+
+
+def _template_group_map_and_direct_nets(
+    layout_report: list[dict[str, Any]],
+    group_specs: list[Any],
+    comp_refs: set[str],
+    expected: dict[str, list[str]],
+    flag_templates: set[str],
+    direct_nets: set[str] | None = None,
+    comp_pin_counts: dict[str, int] | None = None,
+) -> tuple[dict[str, str], set[str]]:
+    """从模板布局报告推导布线器需要的 group_map 与级联直连网 direct_nets。
+
+    只有 chip_container 的子块本身是独立分区（按 child_label 分桶）；opamp 等
+    模板的槽位仍属于父分组，若按 child_label 拆桶会把同组器件判成跨分区，
+    级间信号网因此退化成网名标签而不是导线。align_to / cascade_after 指向的
+    前后级之间共享的信号网加入 direct_nets，强制按导线直连。
+
+    约定优于配置：当 chip_container 未显式指定 wire_direct 且主芯片脚数 <= 16
+    （小型功能 IC 如 NE555/LDO/DC-DC）时，默认按组内直连处理。
+    """
+    from .autoplan import SMALL_IC_MAX_PINS
+
+    slot_group_map: dict[str, str] = {}
+    raw_by_label = {
+        str(g.get("label") or "").strip(): g
+        for g in group_specs if isinstance(g, dict)
+    }
+    direct = {str(n) for n in (direct_nets or set()) if n}
+    for group in layout_report:
+        label = str(group.get("label") or "").strip()
+        tpl_name = str(group.get("template") or "")
+        raw_g = raw_by_label.get(label) or {}
+        slots = group.get("slots") or []
+        if tpl_name.startswith("chip_container"):
+            for dn in (raw_g.get("direct_nets") or []):
+                if dn:
+                    direct.add(str(dn))
+            if "wire_direct" in raw_g:
+                wire_direct = bool(raw_g.get("wire_direct"))
+            elif comp_pin_counts:
+                _chip_refs = {
+                    str(s["ref"]) for s in slots
+                    if s.get("slot") == "chip" and s.get("ref") in comp_refs
+                }
+                wire_direct = bool(
+                    _chip_refs
+                    and max(comp_pin_counts.get(r, 999) for r in _chip_refs) <= SMALL_IC_MAX_PINS
+                )
+            else:
+                wire_direct = False
+            if wire_direct:
+                # 小型功能 IC：整块容器共享父标签，组内信号网全部直连。
+                for slot in slots:
+                    ref = slot.get("ref")
+                    if ref in comp_refs:
+                        slot_group_map[ref] = label
+            else:
+                for slot in slots:
+                    ref = slot.get("ref")
+                    if ref not in comp_refs:
+                        continue
+                    child = str(slot.get("child_label") or "").strip()
+                    slot_group_map[ref] = child or label
+                chip_refs = {
+                    str(s["ref"]) for s in slots
+                    if s.get("slot") == "chip" and s.get("ref") in comp_refs
+                }
+                radial_refs = {
+                    str(s["ref"]) for s in slots
+                    if s.get("radial") and s.get("ref") in comp_refs
+                }
+                if chip_refs and radial_refs:
+                    for net, pins in expected.items():
+                        if net in flag_templates or is_power(net):
+                            continue
+                        rp = {str(p).split(".", 1)[0] for p in pins}
+                        if (rp & chip_refs) and (rp & radial_refs):
+                            direct.add(net)
+        else:
+            for slot in slots:
+                ref = slot.get("ref")
+                if ref in comp_refs:
+                    slot_group_map[ref] = label
+    refs_by_label: dict[str, set[str]] = {}
+    row_by_label: dict[str, int | None] = {}
+    for group in layout_report:
+        label = str(group.get("label") or "").strip()
+        row_by_label[label] = group.get("chain_row")
+        refs_by_label[label] = {
+            str(slot["ref"])
+            for slot in (group.get("slots") or [])
+            if slot.get("ref") in comp_refs
+        }
+    for g in group_specs:
+        if not isinstance(g, dict):
+            continue
+        tgt = str(g.get("align_to") or g.get("cascade_after") or "").strip()
+        if not tgt:
+            continue
+        g_label = str(g.get("label") or "").strip()
+        # 多排并排级联链：换行衔接（上排右端 -> 下排左端）走匹配网名标签，
+        # 不强拉横穿整区的回行长导线；同排相邻级继续走直连导线。
+        row_g = row_by_label.get(g_label)
+        row_t = row_by_label.get(tgt)
+        if row_g is not None and row_t is not None and row_g != row_t:
+            continue
+        gref = refs_by_label.get(g_label, set())
+        tref = refs_by_label.get(tgt, set())
+        for net, pins in expected.items():
+            if net in flag_templates or is_power(net):
+                continue
+            rp = {str(p).split(".", 1)[0] for p in pins}
+            if (rp & gref) and (rp & tref):
+                direct.add(net)
+    return slot_group_map, direct
 
 
 def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool = True,
@@ -1491,6 +1698,18 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
             plan.errors.append("nets 必须是非空对象")
             return plan
 
+    from .autoplan import (
+        assess_design_quality,
+        auto_detect_opamp_cascades,
+        expand_multi_unit_spec,
+        infer_layout_groups,
+    )
+    spec, _mu_notes = expand_multi_unit_spec(ir, spec)
+    raw_comps = spec.get("components")
+    nets = spec.get("nets") or {}
+    if _mu_notes:
+        plan.warnings.extend(_mu_notes)
+
     if region_override is not None:
         # 模块替换：在「模块自己的子区域」里复用整套布局/布线，但那个子区域
         # 并不是页面上真实存在的 RECT 分区（落盘时归到包含它的真实分区里）。
@@ -1512,10 +1731,14 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
             continue
         ref = str(raw.get("ref") or "").strip()
         template_ref = str(raw.get("template") or "").strip()
+        final_ref = str(raw.get("final_ref") or ref).strip()
+        want_part = str(raw.get("template_part_id") or raw.get("unit") or "").strip()
         library = raw.get("library") if isinstance(raw.get("library"), dict) else None
         if library and library.get("source") != "library":
             library = None
-        existing = bool(raw.get("existing"))
+        existing = bool(raw.get("existing")) or (
+            plan.layout_mode == "existing" and not template_ref and not library
+        )
         if not ref:
             plan.errors.append(f"components[{idx}] 需要 ref")
             continue
@@ -1558,14 +1781,41 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
         if not template_ref:
             plan.errors.append(f"components[{idx}] 需要 ref 和 template（或 library）")
             continue
-        if (ir.part_by_ref(ref) and plan.layout_mode != "rebuild"
-                and ref not in (allow_existing_refs or set())):
-            # rebuild 模式下位号"已存在"是常态：那一份会被 clear_region 清掉再重建。
-            # 其它模式撞位号是真错误（会写出两个同名器件）。
-            # allow_existing_refs：模块替换时旧模块的位号先删后加（同一批 edit 计划里）。
-            plan.errors.append(f"位号重复：{ref}")
-            continue
-        template = ir.part_by_ref(template_ref)
+        check_ref = final_ref or ref
+        existing_hits = [p for p in ir.real_parts if p.ref == check_ref]
+        if existing_hits and check_ref not in (allow_existing_refs or set()):
+            if plan.layout_mode == "rebuild":
+                outside = [
+                    p for p in existing_hits
+                    if p.page != region.page or not region.contains(p.x, p.y)
+                ]
+                if outside:
+                    plan.errors.append(
+                        f"位号重复：{check_ref} 已存在于目标分区外（{outside[0].page}），"
+                        "rebuild 不会清理区外器件"
+                    )
+                    continue
+            else:
+                plan.errors.append(f"位号重复：{check_ref}")
+                continue
+        candidates = [p for p in ir.parts if p.ref == template_ref and p.is_real]
+        if not candidates and template_ref:
+            candidates = [p for p in ir.parts if p.part_id == template_ref and p.is_real]
+        template = None
+        if want_part:
+            template = next((p for p in candidates if p.part_id == want_part), None)
+            if template is None:
+                suffix = want_part.lstrip(".")
+                template = next((p for p in candidates
+                                 if p.part_id.endswith("." + suffix)
+                                 or p.part_id.split(".")[-1] == suffix), None)
+            if template is None:
+                plan.errors.append(
+                    f"模板 {template_ref!r} 没有单元 {want_part!r}；可用："
+                    f"{'、'.join(sorted(p.part_id for p in candidates)) or '无'}")
+                continue
+        else:
+            template = candidates[0] if candidates else None
         if template is None or not template.is_real:
             plan.errors.append(f"找不到模板：{template_ref!r}")
             continue
@@ -1575,7 +1825,9 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
         components.append(DesignComponent(
             ref=ref, template=template_ref, value=value, part=template,
             rotation=rotation, bbox=_bbox(template, rotation, template.mirror),
-            mirror=template.mirror,
+            mirror=template.mirror, final_ref=final_ref,
+            template_part_id=(template.part_id if want_part else ""),
+            unique_id=str(raw.get("unique_id") or ""),
         ))
 
     if plan.errors:
@@ -1587,8 +1839,8 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
     # 「一级分区一主芯片」提示：同区有多个 U/IC 时，布局器只会把其中一个当
     # anchor（其余像外围件摆——比如两颗同型号 LDO）。建议拆分区 / 用 layout_groups。
     from .semantics import is_chip as _is_chip
-    _chips = sorted({c.ref for c in components
-                     if _is_chip(replace(c.part, ref=c.ref))})
+    _chips = sorted({(c.final_ref or c.ref) for c in components
+                     if _is_chip(replace(c.part, ref=(c.final_ref or c.ref)))})
     if len(_chips) > 1:
         plan.warnings.append(
             f"一级分区 {region.label or region.id} 内有 {len(_chips)} 个主芯片"
@@ -1652,7 +1904,16 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
 
     if plan.errors:
         return plan
-    plan.expected_nets = expected
+    plan.expected_nets = {}
+    final_by_ref = {c.ref: (c.final_ref or c.ref) for c in components}
+    for net, pins in expected.items():
+        mapped: list[str] = []
+        for pin in pins:
+            ref, num = pin.split(".", 1)
+            mapped_pin = f"{final_by_ref.get(ref, ref)}.{num}"
+            if mapped_pin not in mapped:
+                mapped.append(mapped_pin)
+        plan.expected_nets[net] = mapped
 
     patterns = detect_patterns(
         [replace(c.part, ref=c.ref) for c in components], expected
@@ -1682,7 +1943,7 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
     group_specs = spec.get("layout_groups") or spec.get("groups") or []
     layout_mode = plan.layout_mode
 
-    all_existing = all(isinstance(c, dict) and c.get("existing") for c in raw_comps)
+    all_existing = all(c.existing for c in components) and len(components) == len(raw_comps)
     # ``existing`` 模式 = 「沿用已存在的器件，但重新布局」。
     # 和 `existing: true` 的区别：后者是"位置不动，只补布线"。
     relayout = layout_mode in ("existing", "rebuild")
@@ -1692,9 +1953,6 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
             "（要新建器件请用 template / script 模式，或用 rebuild 自动判断）"
         )
         return plan
-    if relayout and not (group_specs or spec.get("layout_groups")):
-        # 没有二级分区时退回旧脚本布局，但仍是"重新摆位"，不是原地不动
-        plan.warnings.append("layout_mode=existing 未给 layout_groups，改用脚本布局重排")
     pinned = all_existing and not relayout
 
     # ``rebuild``：重建**一个一级分区**。整个分区会被 clear_region 清掉后重放，
@@ -1710,12 +1968,62 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
         plan.warnings.append("rebuild：整个分区清空后重放，全部器件按新建处理")
 
     # 实际用哪种求解方式。``existing`` 只是"沿用已存在器件"这个维度，
-    # 与"用模板还是脚本求解"是两件事：给了二级分区就用模板，否则用脚本。
-    # 早先把 existing 直接当成非 template 分支处理，结果模板根本没跑、
-    # 器件被旧脚本布局随手排成一条（电桥的四臂被拆散）。
-    # rebuild 没有二级分区时也要能走脚本布局（否则 plan_layout 会报"需要 layout_groups"）。
+    # 与"用模板还是脚本求解"是两件事：给了二级分区就用模板，否则先尝试纯网表
+    # 自动推导模板（auto_layout 默认开启），推不出或模板放不下时安全回退脚本布局。
+    explicit_mode = str(spec.get("layout_mode") or "").strip().lower()
+    raw_group_specs = list(group_specs)
+    auto_used = False
+    if (
+        not group_specs
+        and spec.get("auto_layout", True)
+        and explicit_mode != "script"
+        and not pinned
+    ):
+        inferred, auto_notes = infer_layout_groups(
+            components, topology_nets, {f.value for f in ir.flags}, patterns,
+        )
+        if inferred:
+            group_specs = inferred
+            plan.auto_layout_groups = inferred
+            auto_used = True
+            plan.warnings.extend(auto_notes)
+            if plan.layout_mode == "script":
+                plan.layout_mode = "template"
+                layout_mode = "template"
+
     solver_mode = "template" if (layout_mode == "template"
                                  or (relayout and group_specs)) else "script"
+    if relayout and solver_mode != "template":
+        plan.warnings.append(f"layout_mode={layout_mode} 未给 layout_groups，改用脚本布局重排")
+
+    tpl_wire_hints: dict[str, list[list[tuple[float, float]]]] = {}
+    if not pinned and solver_mode == "template":
+        # 模板模式：先补齐未显式声明的运放级联对齐，再由槽位决定相对位置、组间拼装
+        from .templates import TemplateError, net_pin_groups, plan_layout
+
+        group_specs = auto_detect_opamp_cascades(
+            group_specs, components, topology_nets, {f.value for f in ir.flags},
+        )
+        try:
+            tpl_result = plan_layout(
+                group_specs, components, topology_nets, region,
+                net_groups=net_pin_groups(ir, page=region.page),
+                chain_max_per_row=int(spec.get("chain_max_per_row") or 0),
+            )
+            tpl_wire_hints = dict(tpl_result.wire_hints or {})
+            plan.layout_report = tpl_result.report
+            plan.warnings.extend(tpl_result.warnings)
+        except TemplateError as exc:
+            if auto_used:
+                plan.warnings.append(f"自动推导模板未能放下，已回退脚本布局：{exc}")
+                solver_mode = "script"
+                group_specs = []
+                plan.auto_layout_groups = []
+                plan.layout_mode = explicit_mode or "script"
+                layout_mode = plan.layout_mode
+            else:
+                plan.errors.append(str(exc))
+                return plan
 
     routed = None
     if not pinned and solver_mode != "template":
@@ -1739,19 +2047,6 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
         except ValueError as exc:
             plan.errors.append(str(exc))
             return plan
-
-    if not pinned and solver_mode == "template":
-        # 模板模式：组内由槽位决定相对位置，组间按 place 拼装；不再跑旧代价函数
-        from .templates import TemplateError, net_pin_groups, plan_layout
-
-        try:
-            tpl_result = plan_layout(group_specs, components, expected, region,
-                                     net_groups=net_pin_groups(ir, page=region.page))
-        except TemplateError as exc:
-            plan.errors.append(str(exc))
-            return plan
-        plan.layout_report = tpl_result.report
-        plan.warnings.extend(tpl_result.warnings)
 
     groups = _collect_layout_groups(spec, components)
     if not pinned and solver_mode != "template":
@@ -1825,16 +2120,21 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
                         "region": region.label or region.id,
                     })
             continue
-        ops.append({
+        op = {
             "op": "add_component",
             "template": comp.template,
-            "ref": comp.ref,
+            "ref": comp.final_ref or comp.ref,
             "value": comp.value,
             "x": comp.x,
             "y": comp.y,
             "rotation": comp.rotation,
             "mirror": comp.mirror,
-        })
+        }
+        if comp.template_part_id:
+            op["template_part_id"] = comp.template_part_id
+        if comp.unique_id:
+            op["unique_id"] = comp.unique_id
+        ops.append(op)
 
     if layout_mode == "rebuild":
         # 分区重建：**先整体清空该分区**，再按新布局重放。
@@ -1894,17 +2194,31 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
     #
     # 容器的子块**本身就是一个独立分区**，所以带孩子名的 slot 要按子块名登记，
     # 而不是统统记到容器名下——否则布线器以为它们同组，会把跨侧的长连接硬画成导线。
-    for group in plan.layout_report:
-        for slot in group.get("slots") or []:
-            ref = slot.get("ref")
-            if ref not in comp_by_ref:
-                continue
-            child = str(slot.get("child_label") or "").strip()
-            group_map[ref] = child or group["label"]
+    direct_nets: set[str] = {str(n) for n in (spec.get("direct_nets") or []) if n}
+    flag_templates = {f.value for f in ir.flags}
+    slot_group_map, direct_nets = _template_group_map_and_direct_nets(
+        plan.layout_report,
+        group_specs if solver_mode == "template" else [],
+        set(comp_by_ref),
+        expected,
+        flag_templates,
+        direct_nets,
+        comp_pin_counts={c.ref: len(c.part.pins) for c in components},
+    )
+    group_map.update(slot_group_map)
 
     if route_nets:
+        # 收集工程中在当前分区之外仍有引脚的网络名（跨区/跨页网必须在直连导线上保留网名）
+        external_nets: set[str] = set()
+        try:
+            proj_nl = solve(ir, project.universal)
+            local_refs = set(comp_by_ref)
+            for nn, eps in proj_nl.nets.items():
+                if any(ep.rsplit("-", 1)[0] not in local_refs for ep in eps):
+                    external_nets.add(str(nn))
+        except Exception:
+            pass
         if routed is None:
-            flag_templates = {f.value for f in ir.flags}
             from .router import route  # 延迟导入，避免 router -> design 的循环依赖
             slot_rects = [
                 (s["x"] - 12, s["y"] - 12, s["x"] + 12, s["y"] + 12)
@@ -1914,6 +2228,9 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
                 components, expected, region, flag_templates,
                 extra_rects=slot_rects, groups=group_map,
                 flag_slots=plan.power_flag_slots,
+                direct_nets=direct_nets,
+                wire_hints=tpl_wire_hints,
+                external_nets=external_nets,
             )
         ops.extend(routed.operations)
         plan.warnings.extend(routed.warnings)
@@ -1921,6 +2238,14 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
             plan.warnings.append(
                 "退回网名标签的网络：" + "、".join(sorted(routed.label_nets))
             )
+        plan.quality = assess_design_quality(
+            plan,
+            routed,
+            raw_group_specs if raw_group_specs else group_specs,
+            components,
+            expected,
+            flag_templates,
+        )
     else:
         plan.warnings.append("仅布局，未布线")
 
@@ -1931,6 +2256,14 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
         # 这些 stub 是布完线才补的——必须避让已有导线/引脚（否则会和别的网短接，
         # 实测 U1 的 NRST 走线落到 KEY stub 端点，触发 L0.NET_CONFLICT）。
         flag_nets = {f.value for f in ir.flags}
+        comp_bodies: list[tuple[str, tuple[float, float, float, float]]] = []
+        for other in components:
+            bb = body_bbox(other.part, other.rotation, other.mirror)
+            if bb is not None:
+                comp_bodies.append((
+                    other.ref,
+                    (bb[0] + other.x, bb[1] + other.y, bb[2] + other.x, bb[3] + other.y),
+                ))
 
         def _stub_blocked(ax, ay, bx, by) -> bool:
             for o in ops:
@@ -1947,6 +2280,10 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
                     if (min(ax, bx) - 1 <= fx <= max(ax, bx) + 1 and
                             min(ay, by) - 1 <= fy <= max(ay, by) + 1):
                         return True
+            for _ref, (rx0, ry0, rx1, ry1) in comp_bodies:
+                if (max(min(ax, bx), rx0) <= min(max(ax, bx), rx1) + 1e-6 and
+                        max(min(ay, by), ry0) <= min(max(ay, by), ry1) + 1e-6):
+                    return True
             for other in components:
                 for pin in other.part.pins:
                     try:
@@ -1959,6 +2296,22 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
                             min(ay, by) - 0.6 <= py <= max(ay, by) + 0.6):
                         return True
             return False
+
+        # 预计算每个器件同侧单脚信号端口的最大网名字符数，使同侧一排扇出线齐刷刷等长且足够容纳文字
+        side_max_chars: dict[tuple[str, tuple[float, float]], int] = {}
+        for net, pins in topology_nets.items():
+            if len(pins) != 1 or net in flag_nets:
+                continue
+            ref, num = pins[0].split(".", 1)
+            comp = comp_by_ref.get(ref)
+            if comp is None:
+                continue
+            try:
+                dd = _pin_dir(comp, num)
+            except (IndexError, StopIteration, AttributeError, ValueError):
+                continue
+            k = (ref, dd)
+            side_max_chars[k] = max(side_max_chars.get(k, 0), len(net))
 
         for net, pins in topology_nets.items():
             if len(pins) != 1:
@@ -1973,23 +2326,33 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
             except (IndexError, StopIteration, AttributeError, ValueError):
                 continue
             placed = False
-            # stub 先沿引脚出线方向走；旗标/网名自然跟随这个方向
-            dirs = [(dx, dy), (-dy, dx), (-dx, -dy), (dy, -dx)]
+            # 单脚端口（含电源/接地与信号网名）：统一先沿引脚出线方向顺线直出，反方向放最后且禁止穿体
+            dirs = [(dx, dy), (-dy, dx), (dy, -dx), (-dx, -dy)]
+            is_flag = net in flag_nets
+            if is_flag:
+                len_cands = (STUB_LEN, 8.0, 5.0)
+            else:
+                # 信号端口扇出线：按同侧最长网名估算长度（30~40 单位），放不下时逐级回退
+                mc = side_max_chars.get((ref, (dx, dy)), len(net))
+                want = min(40.0, max(30.0, round((mc * 5.0 + 6.0) / 5.0) * 5.0))
+                len_cands = tuple(dict.fromkeys((want, 35.0, 30.0, 25.0, 20.0, 15.0, STUB_LEN, 8.0, 5.0)))
             for sdx, sdy in dirs:
-                # 每个方向再试短长度：引脚旁常被电源总线占满，10 放不下还有 8/5
-                for length in (STUB_LEN, 8.0, 5.0):
+                for length in len_cands:
                     bx, by = x + sdx * length, y + sdy * length
                     if not region.contains(bx, by):
                         continue
-                    if _stub_blocked(x, y, bx, by):
+                    # 端头沿外伸方向多探测 6 单位净距（仅在较长扇出线时启用），
+                    # 避免扇出端头仅隔 1 单位紧贴相邻异网竖线造成视觉粘连。
+                    tip_pad = 6.0 if (not is_flag and length >= 20.0) else 0.0
+                    if _stub_blocked(x, y, bx + sdx * tip_pad, by + sdy * tip_pad):
                         continue
-                    if net in flag_nets:
+                    if is_flag:
                         ops.append({"op": "add_wire", "points": [[x, y], [bx, by]], "net": ""})
                         ops.append({"op": "add_flag", "template": net, "net": net,
                                     "x": bx, "y": by,
                                     "rotation": flag_rotation(net, sdx, sdy)})
                     else:
-                        ops.append({"op": "add_wire", "points": [[x, y], [bx, by]], "net": net})
+                        ops.append({"op": "add_wire", "points": [[x, y], [bx, by]], "net": net, "stub": True})
                     placed = True
                     break
                 if placed:

@@ -28,6 +28,7 @@ lcsc_lib 注入文档后再当模板。
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
 from dataclasses import dataclass, field
 from typing import Any
@@ -282,7 +283,10 @@ def replace_module(project: Project, spec: dict, cards_dir: str,
     res.old_refs = sorted(old_part.refs)
 
     comps = [c for c in (spec.get("components") or []) if isinstance(c, dict)]
-    res.new_refs = sorted({str(c.get("ref") or "").strip() for c in comps} - {""})
+    res.new_refs = sorted({
+        str(c.get("final_ref") or c.get("ref") or "").strip()
+        for c in comps
+    } - {""})
 
     res.problems.extend(_precheck(spec, before))
     try:
@@ -346,19 +350,31 @@ def replace_module(project: Project, spec: dict, cards_dir: str,
         #    裁剪旧导线生成的 add_wire 必须用「旧分区」而不是 res.region，否则
         #    plan_edits 会判定导线点在分区外。取旧器件所在分区。
         old_region_ref = res.region
-        old_regions = {p.region_id for p in ir.parts
-                       if p.page == page and p.is_real and p.ref in set(old_part.refs)}
+        old_refs_set = set(old_part.refs)
+        old_parts = [p for p in ir.parts
+                     if p.page == page and p.is_real and p.ref in old_refs_set]
+        old_regions = {p.region_id for p in old_parts}
         old_region = next((r for r in ir.regions
                            if r.page == page and r.id in old_regions), None)
         if old_region is not None:
             old_region_ref = old_region.label or old_region.id
+        # 多单元器件（同一 ref 的 .1/.2/.3/.4）必须按 primitive_id 逐个删除；
+        # delete_part 给 ref 只会删第一个单元，剩下的单元会和新设计撞位号。
         built = build_edit_spec(project, {
             "page": page, "region": old_region_ref,
-            "ops": [{"kind": "delete_part", "ref": r} for r in old_part.refs],
+            "ops": [{"kind": "delete_part", "ref": p.ref, "id": p.primitive_id}
+                    for p in old_parts],
         })
         if built.errors:
             raise ValueError("删除旧模块：" + "；".join(built.errors[:4]))
-        del_ops = [dict(o) for o in (built.edit_spec.get("operations") or [])]
+        seen_ops: set[str] = set()
+        del_ops: list[dict[str, Any]] = []
+        for raw_op in (built.edit_spec.get("operations") or []):
+            key = json.dumps(raw_op, ensure_ascii=False, sort_keys=True)
+            if key in seen_ops:
+                continue
+            seen_ops.add(key)
+            del_ops.append(dict(raw_op))
         res.warnings.extend(built.warnings)
 
         # 3) 预先算出删完后会悬空的旗标（整页：旧模块可能在别处留下旗标，
