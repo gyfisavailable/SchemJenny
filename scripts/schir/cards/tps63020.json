@@ -1,0 +1,42 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "TPS63020",
+  "aliases": ["TPS63020DSJ", "TPS63020DSJR", "TPS63020DSJT", "TPS63021"],
+  "manufacturer": "Texas Instruments",
+  "category": "dcdc",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": [
+    "TI TPS63020 Datasheet (SLVS916): 1.8V~5.5V 4A High-Efficiency Single-Inductor Buck-Boost Converter",
+    "Pin Functions: L1/L2 connect power inductor; EN active-high enable; PG open-drain power-good output"
+  ],
+  "pins": {
+    "VIN": {"function": "power_in", "note": "1.8~5.5V 主输入电源"},
+    "VINA": {"function": "power_in", "note": "控制电路模拟供电，接 VIN 及去耦电容"},
+    "L1": {"function": "switch_node", "note": "电感桥臂 1，与 L2 之间跨接功率电感"},
+    "L2": {"function": "switch_node", "note": "电感桥臂 2，与 L1 之间跨接功率电感"},
+    "VOUT": {"function": "power_out", "note": "同步升降压功率输出"},
+    "FB": {"function": "feedback", "note": "0.5V 基准，接输出分压电阻"},
+    "EN": {"function": "enable", "active": "high", "note": "高电平使能，不可悬空"},
+    "PS/SYNC": {"function": "config", "note": "低=省电模式，高=强制 PWM 或接外部同步时钟"},
+    "PG": {"function": "power_good", "note": "开漏输出，使用时需接上拉电阻"},
+    "GND": {"function": "ground"},
+    "PGND": {"function": "ground"}
+  },
+  "requirements": [
+    {
+      "kind": "control_level",
+      "pin": "EN",
+      "expect": "high",
+      "confidence": "high",
+      "why": "手册：EN 高电平使能，悬空或拉低将关断输出"
+    },
+    {
+      "kind": "pull",
+      "pin": "PG",
+      "direction": "up",
+      "confidence": "medium",
+      "why": "PG 为开漏输出，使用时需接上拉电阻"
+    }
+  ]
+}

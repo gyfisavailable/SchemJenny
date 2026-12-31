@@ -1,11 +1,12 @@
 # 内置器件知识卡
 
-共 **61** 张（`schemjenny.device_card/1` 格式），`schcheck` / `schfix` / `edit`
+共 **65** 张（`schemjenny.device_card/1` 格式），`schcheck` / `schfix` / `edit`
 等默认从本目录加载。
 
 * 57 张来自常用器件资料卡整理（原目录 `D:\gyfworkshop\LCEDA\cards`，
   全部 `reviewed: true`）；其中 `STM32F103C8T6` 用字段更全的新版覆盖了旧卡。
 * 4 张是原 skill 内置：`ADA4937-1`、`LD39050`、`SGM5100`、`TPS7A2033`。
+* 4 张是开关电源三拓扑专项补充：`TPS568230`、`MP1584`、`TPS61088`、`TPS63020`（全部 `reviewed: true`）。
 
 校验（结构 / 条款 / TBD / 来源）：
 
@@ -22,7 +23,7 @@ python scripts/schcheck.py --check-cards
 | 仪表放大器 | AD620, INA333 |
 | 差分放大器 | ADA4937-1 |
 | LDO 线性稳压 | ADP151, AMS1117, LD39050, LM1117, LM317, LT3045, NCP1117, TLV755P, TPS736, TPS7A02, TPS7A2033 |
-| DC-DC 开关电源 | LM2596, MC34063A, TPS5430, TPS62130 |
+| DC-DC 开关电源 | LM2596, MC34063A, MP1584, TPS5430, TPS568230, TPS61088, TPS62130, TPS63020 |
 | 基准源 | TL431 |
 | MCU | ATmega328P, ESP32, MSP430G2553, RP2040, RP2350, STM32F030C8T6, STM32F103C8T6, STM32F407VGT6, STM32G030C8T6, STM32L431CBT6 |
 | USB 转串口 | CH340, CH343, CP2102, CP2102N, MCP2200, MCP2221A, TUSB3410 |

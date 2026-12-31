@@ -30,7 +30,8 @@ SchemJenny 是一个可直接安装的 Agent Skill，面向**嘉立创EDA（LCED
 | `schemedit.py` | 指定功能分区内放元件、连线、加文字、新建分区 |
 | `schreplace.py` | 通用模块替换（接口保持型）：给新网表，在模块区域内复用布局/布线重建 |
 | `schrebuild.py` | 一级分区重建：自动找更宽松位置，本页放不下自动新建图页 |
-| `schdesign.py` | 网表驱动设计：AI 只给器件+网络，脚本按模板/槽位摆放、混合布线、网表复验 |
+| `schdesign.py` | 网表驱动设计：AI 只给器件+网络，脚本自动推导模板（含 Buck/Boost/Buck-Boost 开关电源三拓扑与运放级联）、合成电源旗标、省略冗余局部网名、混合布线与网表复验 |
+| `schsym.py` | 芯片符号引脚功能重绘：保宽纵拉、按功能左右分组（SMPS 左入右出 / 四开关 `L1`/`L2` 顶部拱桥），100% 保留封装映射，跨页共享自动克隆 |
 | `schfix.py` | 受控修正：对高置信问题生成修正计划（控制脚极性接反、去耦容值不足），写后复验 |
 | `schpartition.py` | 分区规范校验：一级分区框 / `design.json` 的二级分组 |
 | `schpage.py` · `schpart.py` | 新建图页并画分区框 · 无框时自动推断一级分区 |
@@ -330,7 +331,7 @@ python scripts/schcheck.py <工程.eprj3> --list-missing
 
 脚本会列出缺卡芯片并生成 `cards_draft.json`。按手册填写后，人工复核并置 `reviewed: true`，下次体检自动生效。
 
-当前内置 **61 张**器件知识卡（运放/比较器/LDO/DC-DC/MCU/USB 转串口/RS-485/CAN/电平转换/传感器/ADC 等），清单见 `scripts/schir/cards/README.md`；可用 `python scripts/schcheck.py --check-cards` 自检。
+当前内置 **65 张**器件知识卡（运放/比较器/LDO/DC-DC/MCU/USB 转串口/RS-485/CAN/电平转换/传感器/ADC 等），清单见 `scripts/schir/cards/README.md`；可用 `python scripts/schcheck.py --check-cards` 自检。
 
 卡片规范、严重度映射与填卡原则见 [`references/device-cards.md`](references/device-cards.md)。
 
@@ -374,6 +375,7 @@ scripts/
   schpart.py                 无分区框时自动推断一级分区
   schpartition.py            分区规范校验 CLI（只读）
   schdesign.py               网表驱动设计 / 二级分区模板布局 CLI（默认 dry-run）
+  schsym.py                  芯片符号引脚功能重绘 CLI（默认 dry-run，保宽纵拉、零改封装映射）
   schreplace.py              通用模块替换（接口保持型）
   schrebuild.py              一级分区重建（自动选位 / 新建图页）
   schmodule.py               模块接口契约导出 / 校验

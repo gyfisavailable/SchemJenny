@@ -10,6 +10,7 @@ wire-first：
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -718,8 +719,8 @@ class Router:
             if b != expanded[-1]:
                 expanded.append(b)
         pts = expanded
-        # 只有“靠网名连接”的 stub 才写 NET 属性；直连导线和电源线都不写
-        op_net = net if (label and not is_power(net)) else ""
+        # 只有“靠网名连接”的 stub/主干才写 NET 属性；有旗标的电源网不写
+        op_net = net if (label and not self._can_flag(net)) else ""
         op_idx = len(self.result.operations)
         self.result.operations.append({
             "op": "add_wire", "points": [list(p) for p in pts], "net": op_net,
@@ -1274,62 +1275,143 @@ class Router:
                     self.result.wire_nets.add(net)
 
     def _route_power(self, power_nets: list[str]) -> None:
-        """最后放电源：同高度相邻脚合并成小总线，其余就近放旗标。"""
+        """最后放电源：优先走模板给定的功率主干 wire_hints，再合并同高度相邻脚，其余就近放旗标。"""
         for net in power_nets:
             keys = [k for k in self._net_keys(net) if k not in self.skip_power_pins]
             handled: set[tuple[str, str]] = set()
+            # 0. 若模板给出了功率主干 wire_hints（如 Buck 的 VIN 输入母线或 VOUT 输出母线），
+            #    先整条走导线相连，并在主干外端（输入放左端、输出放右端）挂一枚电源旗标；
+            #    未落在该主干上的远端辅助脚（如 EN 上拉电阻端）交由后续循环就近挂旗标。
+            hint_paths = self.wire_hints.get(net) or []
+            if hint_paths and keys and not is_gnd(net):
+                norm_paths = [
+                    self._orthogonal_path([(round(float(px), 4), round(float(py), 4)) for px, py in path])
+                    for path in hint_paths if len(path) >= 2
+                ]
+                covered = [
+                    k for k in keys
+                    if (xy := self.pin_xy.get(k)) is not None
+                    and any(self._pt_on_path(xy, path) for path in norm_paths)
+                ]
+                if len(covered) >= 2:
+                    same_net_pins = set(covered)
+                    all_clean = True
+                    for path in norm_paths:
+                        refs = {
+                            k[0] for k in same_net_pins
+                            if self._pt_on_path(self.pin_xy[k], path)
+                        }
+                        if not self._clean(path, net, refs, skip_pins=same_net_pins):
+                            all_clean = False
+                            break
+                    if all_clean:
+                        for path in norm_paths:
+                            self._add(path, net, label=False, snap=False)
+                        handled.update(covered)
+                        # 判断主干朝左还是朝右延伸：若多脚 IC 在右端（如 VIN + Cin），旗标挂在最左端；
+                        # 否则（如 L + FB + Cout 的 VOUT 母线）挂在最右端。
+                        cov_by_x = sorted(covered, key=lambda k: (self.pin_xy[k][0], -self.pin_xy[k][1]))
+                        ic_xs = [
+                            self.pin_xy[k][0] for k in covered
+                            if len(self.components[k[0]].part.pins) >= 4
+                        ]
+                        avg_all_x = sum(self.pin_xy[k][0] for k in covered) / len(covered)
+                        is_left_bus = bool(ic_xs) and (sum(ic_xs) / len(ic_xs) > avg_all_x)
+                        anchor = cov_by_x[0] if is_left_bus else cov_by_x[-1]
+                        other_end = cov_by_x[-1] if is_left_bus else cov_by_x[0]
+                        side_dx = -1.0 if is_left_bus else 1.0
+                        placed = self._place_flag(anchor, net, 0.0, 1.0)
+                        if not placed:
+                            placed = self._place_flag(anchor, net, side_dx, 0.0)
+                        if not placed:
+                            placed = self._place_flag(other_end, net, 0.0, 1.0)
+                        if not placed:
+                            for k in cov_by_x:
+                                if self._place_flag(k, net, *_pin_dir(self.components[k[0]], k[1])):
+                                    placed = True
+                                    break
+                        if not placed:
+                            fx, fy = self.pin_xy[anchor]
+                            self.result.operations.append({
+                                "op": "add_flag", "template": net, "net": net,
+                                "x": fx, "y": fy,
+                                "rotation": self._flag_rotation(net, 0.0, 1.0),
+                            })
+                            self.flag_rects.append((fx - 12, fy - 12, fx + 12, fy + 12))
+                            self.result.warnings.append(f"电源脚 {anchor[0]}.{anchor[1]} 放不下旗标，已贴脚放置")
             # 同一水平高度、间距不大的电源脚合并成一条小总线：
             # 仅合并同精确 Y、不反向出线且不穿体/不碰异网的引脚（避免把芯片左右
             # 两侧同高电源脚如 U1.8/U1.20 或 U2.5/U2.12 用横线贯穿芯片本体焊在一起）。
             rows: dict[int, list[tuple[str, str]]] = {}
             for k in keys:
+                if k in handled:
+                    continue
                 rows.setdefault(round(self.pin_xy[k][1] * 2), []).append(k)
             for _ykey, row in rows.items():
                 if len(row) < 2:
                     continue
                 row.sort(key=lambda k: self.pin_xy[k][0])
-                xs = [self.pin_xy[k][0] for k in row]
-                ys_exact = [self.pin_xy[k][1] for k in row]
-                if max(xs) - min(xs) > 100 or max(ys_exact) - min(ys_exact) > 0.05:
-                    continue
-                exact_y = ys_exact[0]
-                # 左端引脚朝左或右端引脚朝右时，水平横线会反向穿回器件本体
-                ldx, _ldy = _pin_dir(self.components[row[0][0]], row[0][1])
-                rdx, _rdy = _pin_dir(self.components[row[-1][0]], row[-1][1])
-                if ldx < -0.5 or rdx > 0.5:
-                    continue
-                skip_refs = {k[0] for k in row}
-                if not all(
-                    self._clean([(a, exact_y), (b, exact_y)], net, skip_refs)
-                    for a, b in zip(xs, xs[1:])
-                ):
-                    continue
-                for a, b in zip(xs, xs[1:]):
-                    self._add([(a, exact_y), (b, exact_y)], net)
-                handled.update(row)
-                left = row[0]
-                # 旗标跟随引脚出线方向；器件旋转保证电源脚朝上、地脚朝下
-                # （见 grouplayout 的电源朝向打分），所以旗标自然不倒。
-                fdy = -1 if is_gnd(net) else 1
-                placed = self._place_flag(left, net, 0, fdy)
-                if not placed:
-                    for k in row:
-                        if self._place_flag(k, net, *_pin_dir(self.components[k[0]], k[1])):
-                            placed = True
-                            break
-                if not placed:
-                    # 整行都放不下旗标（被信号线/器件占位）：至少贴脚放一个，
-                    # 否则这根合并总线 net="" 又无旗标 → 该网失去网名（实测 3V3 丢端口）
-                    k = row[0]
-                    fx, fy = self.pin_xy[k]
-                    pdx, pdy = _pin_dir(self.components[k[0]], k[1])
-                    self.result.operations.append({
-                        "op": "add_flag", "template": net, "net": net,
-                        "x": fx, "y": fy,
-                        "rotation": self._flag_rotation(net, pdx, pdy),
-                    })
-                    self.flag_rects.append((fx - 12, fy - 12, fx + 12, fy + 12))
-                    self.result.warnings.append(f"电源脚 {k[0]}.{k[1]} 放不下旗标，已贴脚放置")
+                # 按相邻水平间距 ≤ 95 分簇（支持电感 + 反馈 + 多颗并联输出电容形成完整水平母线）
+                hclusters: list[list[tuple[str, str]]] = []
+                for k in row:
+                    if (not hclusters
+                            or self.pin_xy[k][0] - self.pin_xy[hclusters[-1][-1]][0] > 95.0):
+                        hclusters.append([k])
+                    else:
+                        hclusters[-1].append(k)
+                for hrow in hclusters:
+                    if len(hrow) < 2:
+                        continue
+                    xs = [self.pin_xy[k][0] for k in hrow]
+                    ys_exact = [self.pin_xy[k][1] for k in hrow]
+                    if max(xs) - min(xs) > 420.0 or max(ys_exact) - min(ys_exact) > 0.05:
+                        continue
+                    exact_y = ys_exact[0]
+                    # 左端引脚朝左或右端引脚朝右时，水平横线会反向穿回器件本体
+                    ldx, _ldy = _pin_dir(self.components[hrow[0][0]], hrow[0][1])
+                    rdx, _rdy = _pin_dir(self.components[hrow[-1][0]], hrow[-1][1])
+                    if ldx < -0.5 or rdx > 0.5:
+                        continue
+                    skip_refs = {k[0] for k in hrow}
+                    if not all(
+                        self._clean([(a, exact_y), (b, exact_y)], net, skip_refs)
+                        for a, b in zip(xs, xs[1:])
+                    ):
+                        continue
+                    for a, b in zip(xs, xs[1:]):
+                        self._add([(a, exact_y), (b, exact_y)], net)
+                    handled.update(hrow)
+                    fdy = -1 if is_gnd(net) else 1
+                    # 非 GND 功率母线（如 +5V 输出母线）优先在右端挂旗标，GND 优先在左端挂旗标
+                    anchor = hrow[0] if is_gnd(net) else hrow[-1]
+                    placed = self._place_flag(anchor, net, 0, fdy)
+                    if not placed:
+                        # 下方/上方被信号线挡住时，尝试从母线左端向左或右端向右平引挂旗标
+                        side_cands = (
+                            [(hrow[0], -1.0, 0.0), (hrow[-1], 1.0, 0.0)]
+                            if is_gnd(net)
+                            else [(hrow[-1], 1.0, 0.0), (hrow[0], -1.0, 0.0)]
+                        )
+                        for cand_k, sdx, sdy in side_cands:
+                            if self._place_flag(cand_k, net, sdx, sdy):
+                                placed = True
+                                break
+                    if not placed:
+                        for k in hrow:
+                            if self._place_flag(k, net, *_pin_dir(self.components[k[0]], k[1])):
+                                placed = True
+                                break
+                    if not placed:
+                        k = anchor
+                        fx, fy = self.pin_xy[k]
+                        pdx, pdy = _pin_dir(self.components[k[0]], k[1])
+                        self.result.operations.append({
+                            "op": "add_flag", "template": net, "net": net,
+                            "x": fx, "y": fy,
+                            "rotation": self._flag_rotation(net, pdx, pdy),
+                        })
+                        self.flag_rects.append((fx - 12, fy - 12, fx + 12, fy + 12))
+                        self.result.warnings.append(f"电源脚 {k[0]}.{k[1]} 放不下旗标，已贴脚放置")
             # 竖排（IC 边缘）的电源/地脚汇成竖直总线，只挂一个旗标
             self._bus_power_columns(net, keys, handled)
             for k in keys:
@@ -1502,10 +1584,11 @@ class Router:
         return False
 
     def _route_hinted_net(self, net: str, keys: list[tuple[str, str]]) -> bool:
-        """按模板给定的折线路径布线（如 SK 跟随器从运放下方绕行）。
+        """按模板给定的折线路径布线（如 SK 跟随器、Buck 电源主干）。
 
-        只有折线覆盖该网全部引脚且每一段都不碰到异网引脚/本体/导线时才采用；
-        任一条件不满足返回 False，由调用方退回通用自动布线。
+        若折线覆盖该网全部引脚，直接全部走导线；若折线覆盖 ≥2 个主干引脚（如 Buck 的
+        VIN/VREG5 局部主干）且存在少量远端辅助引脚（如 EN 上拉 / PGOOD 上拉），则主干
+        标注网名、远端脚补短网名标签，避免长线横穿芯片或功率主干。任一段碰撞返回 False。
         """
         paths = self.wire_hints.get(net) or []
         if not paths or not keys:
@@ -1515,22 +1598,31 @@ class Router:
                  for path in paths if len(path) >= 2]
         if not paths:
             return False
-        # 覆盖检查：该网每个引脚都落在某条折线上
+        covered: list[tuple[str, str]] = []
+        uncovered: list[tuple[str, str]] = []
         for key in keys:
             xy = self.pin_xy.get(key)
-            if xy is None or not any(self._pt_on_path(xy, path) for path in paths):
-                return False
-        # 碰撞检查（先全部验证，再写入，避免半截状态）
+            if xy is not None and any(self._pt_on_path(xy, path) for path in paths):
+                covered.append(key)
+            else:
+                uncovered.append(key)
+        if len(covered) < min(2, len(keys)):
+            return False
+        # 碰撞检查（先全部验证，再写入，避免半截状态）：
+        # 同网所有落在路径上的引脚（含中间并联过脚）均允许穿过，异网引脚/本体严格拦截。
+        same_net_pins = set(covered)
         for path in paths:
-            refs: set[str] = set()
-            for pt in (path[0], path[-1]):
-                for key, xy in self.pin_xy.items():
-                    if abs(xy[0] - pt[0]) <= 0.05 and abs(xy[1] - pt[1]) <= 0.05:
-                        refs.add(key[0])
-            if not self._clean(path, net, refs):
+            refs = {
+                key[0] for key in same_net_pins
+                if self._pt_on_path(self.pin_xy[key], path)
+            }
+            if not self._clean(path, net, refs, skip_pins=same_net_pins):
                 return False
-        for path in paths:
-            self._add(path, net, snap=False)
+        need_label = bool(uncovered)
+        for idx_p, path in enumerate(paths):
+            self._add(path, net, label=(need_label and idx_p == 0), snap=False)
+        for key in uncovered:
+            self._label_pin(key, net, flag=False)
         return True
 
     def run(self) -> RouteResult:
@@ -1582,7 +1674,7 @@ class Router:
         """
         by_net: dict[str, list[int]] = {}
         for idx, op in enumerate(self.result.operations):
-            if op.get("op") != "add_wire":
+            if op.get("op") != "add_wire" or op.get("stub"):
                 continue
             net = self.result.wire_net_by_op.get(idx) or str(op.get("net") or "")
             if net and len(op.get("points") or []) >= 2:
@@ -1721,10 +1813,9 @@ class Router:
                 for jdx, jnet in wires:
                     if jnet != net or jdx == idx:
                         continue
-                    for p in (self.result.operations[jdx].get("points") or []):
-                        if len(p) != 2:
-                            continue
-                        px, py = float(p[0]), float(p[1])
+                    jpts = [tuple(map(float, p)) for p in (self.result.operations[jdx].get("points") or []) if len(p) == 2]
+                    # 1) T 接：另一条同网导线的顶点落在本段内部
+                    for px, py in jpts:
                         for i, (a, b) in enumerate(zip(pts, pts[1:])):
                             if (px, py) == a or (px, py) == b:
                                 continue
@@ -1736,17 +1827,30 @@ class Router:
                                 if (abs(py - a[1]) <= 0.6
                                         and min(a[0], b[0]) + 0.6 < px < max(a[0], b[0]) - 0.6):
                                     mids.setdefault(i, set()).add((px, a[1]))
+                    # 2) 十字交点：另一条同网导线的垂直线段与本段正交相交
+                    for ja, jb in zip(jpts, jpts[1:]):
+                        j_vert = abs(ja[0] - jb[0]) <= 1e-6
+                        j_horz = abs(ja[1] - jb[1]) <= 1e-6
+                        if not (j_vert or j_horz):
+                            continue
+                        for i, (a, b) in enumerate(zip(pts, pts[1:])):
+                            if j_vert and abs(a[1] - b[1]) <= 1e-6:
+                                ix, iy = ja[0], a[1]
+                                if (min(a[0], b[0]) + 0.6 < ix < max(a[0], b[0]) - 0.6
+                                        and min(ja[1], jb[1]) - 0.6 <= iy <= max(ja[1], jb[1]) + 0.6):
+                                    mids.setdefault(i, set()).add((ix, iy))
+                            elif j_horz and abs(a[0] - b[0]) <= 1e-6:
+                                ix, iy = a[0], ja[1]
+                                if (min(a[1], b[1]) + 0.6 < iy < max(a[1], b[1]) - 0.6
+                                        and min(ja[0], jb[0]) - 0.6 <= ix <= max(ja[0], jb[0]) + 0.6):
+                                    mids.setdefault(i, set()).add((ix, iy))
                 if not mids:
                     continue
                 new_pts = [pts[0]]
                 for i, (a, b) in enumerate(zip(pts, pts[1:])):
-                    sgn = ((1.0 if b[0] > a[0] else -1.0) if abs(a[0] - b[0]) > 1e-6
-                           else (1.0 if b[1] > a[1] else -1.0))
+                    # 距起点 a 的曼哈顿距离天然单调递增（4 个方向一致）
                     extra = sorted(mids.get(i) or (),
                                    key=lambda p: abs(p[0] - a[0]) + abs(p[1] - a[1]))
-                    if sgn < 0:
-                        extra = sorted(mids.get(i) or (),
-                                       key=lambda p: -(abs(p[0] - a[0]) + abs(p[1] - a[1])))
                     for p in extra:
                         if p != new_pts[-1] and p != b:
                             new_pts.append(p)
@@ -1755,14 +1859,77 @@ class Router:
                     op["points"] = [list(p) for p in new_pts]
                     changed = True
 
+    @staticmethod
+    def _is_local_passive_comp(comp: DesignComponent) -> bool:
+        """判断器件是否为局部无源/分立件（2 脚 R/C/L/D/F/Z/TVS/ESD/FB 或 3 脚电位器/双二极管）。"""
+        n_pins = len(comp.part.pins)
+        if n_pins < 2 or n_pins > 3:
+            return False
+        r_up = comp.ref.upper()
+        if r_up.startswith(("RF", "RN")):
+            return False
+        if n_pins == 2:
+            return r_up.startswith(("R", "C", "L", "D", "F", "Z", "TVS", "ESD"))
+        # 3 脚仅允许电位器/可调电阻或双二极管等无源分立件
+        return r_up.startswith(("RV", "VR", "POT", "D", "LED", "TVS", "ESD"))
+
+    @staticmethod
+    def _is_local_passive_ic_pin(pin_name: str) -> bool:
+        """判断单芯片引脚是否属于局部无源网络脚（自举/开关/反馈/软启/模式/补偿/本地使能分压等）。
+
+        注意：
+        - 显式排除 ``PGOOD``/``PG``/``FAULT`` 等对外状态输出脚，以及 MCU ``BOOT0``/``BOOT1``
+          （不剥离 ``BOOT`` 后的数字，避免误伤 ``BOOT0``）；
+        - 纯数字引脚名（如 ``"1"``/``"2"``）一律返回 False，保守保留网名。
+        """
+        raw = str(pin_name or "").strip().upper()
+        if not raw or raw.isdigit():
+            return False
+        exact_tokens = {
+            # SMPS 自举/开关/反馈/软启/模式/补偿/限流/本地分压使能
+            "BST", "BOOT", "BS", "CBST", "VBST", "BOOTSTRAP",
+            "SW", "PH", "LX", "PHASE", "VSW", "SWC", "SWE", "OUTPUT", "L1", "L2",
+            "FB", "FEEDBACK", "VFB", "VSENSE", "VOS", "SENSE", "ADJ",
+            "SS", "TRK", "TRACK", "SOFT", "CSS",
+            "MODE", "FREQ", "FSW", "RT", "CT", "AAM", "FSEL", "PS", "SYNC", "PFM", "PWM",
+            "COMP", "ITH", "ILIM", "OCSET", "CS", "ISEN",
+            "EN", "ENA", "RUN", "CE", "SHDN", "ONOFF", "UVLO",
+            # LDO / 电荷泵 / 内部 LDO 局部旁路脚（若被拆分多处供电则已写网名，不会进本函数）
+            "BYP", "NR", "CBYP", "CN", "C+", "C-", "CAP+", "CAP-", "FLY+", "FLY-",
+            "VREG", "VREG5", "INTVCC", "DRVCC", "VCC", "BIAS", "BP",
+        }
+        digit_strip_bases = {
+            "BST", "SW", "PH", "LX", "VSW", "FB", "VFB", "VSENSE",
+            "SS", "MODE", "FREQ", "FSW", "COMP", "ILIM", "ISEN", "CS", "EN",
+        }
+        norm = raw.replace("#", "").replace("ON/OFF", "ONOFF").replace("N/C", "NC")
+        tokens = [t for t in re.split(r"[\s/_-]+", norm) if t]
+        if not tokens:
+            return False
+        # 若含输出/状态/总线语义词，绝不省略（如 EN/PGOOD 或 FAULT）
+        keep_tokens = {"PGOOD", "PG", "POK", "PWRGD", "FAULT", "STAT", "FLG", "NPG", "BOOT0", "BOOT1"}
+        if any(t in keep_tokens for t in tokens):
+            return False
+        for tok in tokens:
+            if tok in exact_tokens:
+                return True
+            stripped = tok.rstrip("0123456789")
+            if stripped != tok and stripped in digit_strip_bases:
+                return True
+        return False
+
     def _is_redundant_local_net(self, net: str) -> bool:
         """判断是否属于“无需在直连导线上印出网名”的纯局部内部节点。
 
-        满足以下全部前提时省略标注，避免像 ``NLED_PWR`` / ``NLED_PC13`` 这类
-        电阻与 LED 之间的局部连线在图面上徒增杂乱网名：
+        满足以下全部前提时省略标注（注：本函数仅在整网已靠物理导线 100% 直连、
+        无需网名拼接且无电源旗标时由 `_stamp_missing_net_names` 调用）：
         1. 非跨区/跨页网络（``net not in self.external_nets``）；
-        2. 属于自动生成匿名网，或仅连接 2 个 2 脚无源/分立器件（R/C/L/D/LED/FB/F/TVS/ESD/Z），
-           且网名不含参考电压/测点语义词（VREF/VBIAS/VCM/VMID/VOUT/VIN/TP/TEST）。
+        2. 属于自动生成匿名网；或网名非电源轨/参考电压/测点（``is_power`` /
+           ``VREF/VBIAS/VCM/VMID/VOUT/VIN/TP/TEST``）且满足以下之一：
+           a. 纯无源/分立件之间的局部连线（如 ``NLED_PWR``、``Rbst-Cbst``、电阻-电位器）；
+           b. 仅连 1 颗芯片 + 局部无源件，且该芯片在本网上的全部引脚均为局部无源功能脚
+              （如 Buck/Boost/LDO 的 ``BST/SW/FB/EN/SS/MODE/COMP/RT/ILIM``）。
+              对外状态输出（``PGOOD``）、MCU 启动脚（``BOOT0``）及跨芯片/跨连接器信号一律保留。
         """
         if net in self.external_nets:
             return False
@@ -1771,21 +1938,43 @@ class Router:
             return True
         if up.startswith(("__ANON_", "AUTO_N", "N$", "NET_", "$")):
             return True
-        if any(w in up for w in ("VREF", "VBIAS", "VCM", "VMID", "VOUT", "VIN", "TEST", "TP")):
+        if is_power(net) or any(w in up for w in ("VREF", "VBIAS", "VCM", "VMID", "VOUT", "VIN", "TEST", "TP")):
             return False
         pins = self.nets.get(net, [])
-        if len(pins) != 2:
+        if len(pins) < 2:
             return False
+
+        passive_refs: set[str] = set()
+        active_pins: dict[str, list[str]] = {}
         for item in pins:
-            ref = item.split(".", 1)[0]
+            if "." in item:
+                ref, pnum = item.split(".", 1)
+            elif "-" in item:
+                ref, pnum = item.rsplit("-", 1)
+            else:
+                return False
             comp = self.components.get(ref)
-            if comp is None or len(comp.part.pins) != 2:
+            if comp is None:
                 return False
-            r_up = ref.upper()
-            if not (r_up.startswith(("R", "C", "L", "D", "F", "Z", "TVS", "ESD"))
-                    and not r_up.startswith("RF")):
-                return False
-        return True
+            if self._is_local_passive_comp(comp):
+                passive_refs.add(ref)
+            else:
+                active_pins.setdefault(ref, []).append(pnum)
+
+        # (a) 纯局部无源/分立件互连（如 R-LED、R-C、R-RV）
+        if not active_pins:
+            return len(passive_refs) >= 2
+
+        # (b) 单颗 IC + 局部无源件，且芯片端全部引脚均为局部无源功能脚
+        if len(active_pins) == 1 and passive_refs:
+            ic_ref, ic_pnums = next(iter(active_pins.items()))
+            ic_comp = self.components[ic_ref]
+            pin_names = {str(p.number): str(getattr(p, "name", "") or "") for p in ic_comp.part.pins}
+            return bool(ic_pnums) and all(
+                self._is_local_passive_ic_pin(pin_names.get(pn, ""))
+                for pn in ic_pnums
+            )
+        return False
 
     def _stamp_missing_net_names(self) -> None:
         """给"全靠直连、没写网名"的网补上网名。

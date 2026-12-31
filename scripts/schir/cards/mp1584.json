@@ -1,0 +1,41 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "MP1584",
+  "aliases": ["MP1584EN", "MP1584EN-LF", "MP1584EN-LF-Z"],
+  "manufacturer": "Monolithic Power Systems",
+  "category": "dcdc",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": [
+    "MPS MP1584 Datasheet Rev 1.0: 4.5V~28V 3A 1.5MHz Asynchronous Step-Down Converter",
+    "Pin Functions: BST requires 100nF bootstrap capacitor to SW; EN active-high enable; COMP connects external RC compensation to GND"
+  ],
+  "pins": {
+    "VIN": {"function": "power_in", "note": "4.5~28V 主输入电源"},
+    "SW": {"function": "switch_node", "note": "异步开关节点，外接续流肖特基二极管与功率电感"},
+    "BST": {"function": "bootstrap", "note": "对 SW 接 100nF 自举电容"},
+    "FB": {"function": "feedback", "note": "0.8V 基准，接输出分压电阻"},
+    "EN": {"function": "enable", "active": "high", "note": "高电平使能，可接 VIN 分压设定 UVLO"},
+    "FREQ": {"function": "config", "note": "对地电阻设定开关频率（100kHz~1.5MHz）"},
+    "COMP": {"function": "compensation", "note": "外接串联 RC 补偿网络到 GND"},
+    "GND": {"function": "ground"},
+    "EP": {"function": "ground"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "BST",
+      "min": "47nF",
+      "to": "SW",
+      "confidence": "high",
+      "why": "手册：BST 与 SW 之间必须接 100nF 自举电容以驱动内部高边开关管"
+    },
+    {
+      "kind": "control_level",
+      "pin": "EN",
+      "expect": "high",
+      "confidence": "high",
+      "why": "手册：EN 高电平启动，拉低关断输出"
+    }
+  ]
+}

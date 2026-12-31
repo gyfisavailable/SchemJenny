@@ -1746,7 +1746,23 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
             plan.errors.append(f"位号重复：{ref}")
             continue
         if existing:
-            template = ir.part_by_ref(ref)
+            # 优先在目标图页与目标分区内按 (ref, want_part) 定位，避免跨页多单元误拿到别的页的单元
+            page_hits = [p for p in ir.real_parts if p.ref == ref and p.page == region.page]
+            if not page_hits:
+                page_hits = [p for p in ir.real_parts if p.ref == ref]
+            template = None
+            if want_part and page_hits:
+                template = next((p for p in page_hits if p.part_id == want_part), None)
+                if template is None:
+                    suf = want_part.lstrip(".")
+                    template = next(
+                        (p for p in page_hits
+                         if p.part_id.endswith("." + suf) or p.part_id.split(".")[-1] == suf),
+                        None,
+                    )
+            if template is None and page_hits:
+                in_reg = [p for p in page_hits if region.contains(p.x, p.y)]
+                template = (in_reg[0] if in_reg else page_hits[0])
             if template is None or not template.is_real:
                 plan.errors.append(f"existing 找不到已放置器件：{ref}")
                 continue
@@ -1758,6 +1774,8 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
                 rotation=template.rotation, bbox=_bbox(template, template.rotation, template.mirror),
                 mirror=template.mirror, existing=True,
                 x=template.x, y=template.y,
+                template_part_id=template.part_id,
+                unique_id=str((template.properties or {}).get("Unique ID") or ""),
             ))
             continue
         if library:
@@ -1781,23 +1799,6 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
         if not template_ref:
             plan.errors.append(f"components[{idx}] 需要 ref 和 template（或 library）")
             continue
-        check_ref = final_ref or ref
-        existing_hits = [p for p in ir.real_parts if p.ref == check_ref]
-        if existing_hits and check_ref not in (allow_existing_refs or set()):
-            if plan.layout_mode == "rebuild":
-                outside = [
-                    p for p in existing_hits
-                    if p.page != region.page or not region.contains(p.x, p.y)
-                ]
-                if outside:
-                    plan.errors.append(
-                        f"位号重复：{check_ref} 已存在于目标分区外（{outside[0].page}），"
-                        "rebuild 不会清理区外器件"
-                    )
-                    continue
-            else:
-                plan.errors.append(f"位号重复：{check_ref}")
-                continue
         candidates = [p for p in ir.parts if p.ref == template_ref and p.is_real]
         if not candidates and template_ref:
             candidates = [p for p in ir.parts if p.part_id == template_ref and p.is_real]
@@ -1819,6 +1820,42 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
         if template is None or not template.is_real:
             plan.errors.append(f"找不到模板：{template_ref!r}")
             continue
+
+        check_ref = final_ref or ref
+        from .chipcheck import is_compatible_multi_unit, same_board_parts_by_ref, shared_unique_id_for_ref
+        existing_hits = same_board_parts_by_ref(ir, check_ref, target_page=region.page)
+        comp_uid = str(raw.get("unique_id") or "").strip()
+        if existing_hits and check_ref not in (allow_existing_refs or set()):
+            if plan.layout_mode == "rebuild":
+                outside = [
+                    p for p in existing_hits
+                    if p.page != region.page or not region.contains(p.x, p.y)
+                ]
+            else:
+                outside = list(existing_hits)
+            if outside:
+                ok_mu, mu_reason = is_compatible_multi_unit(outside, template)
+                if not ok_mu:
+                    if plan.layout_mode == "rebuild":
+                        plan.errors.append(
+                            f"位号重复：{check_ref} 已存在于目标分区外（{outside[0].page}），"
+                            f"且无法作为同一多单元芯片合并（{mu_reason}）"
+                        )
+                    else:
+                        plan.errors.append(f"位号重复：{check_ref}（{mu_reason}）")
+                    continue
+                # 合法的跨页/跨区多单元放置：自动继承已有单元的 Unique ID 并锁定 part_id
+                inherited_uid = shared_unique_id_for_ref(ir, check_ref, target_page=region.page)
+                if inherited_uid:
+                    if comp_uid and comp_uid != inherited_uid:
+                        plan.errors.append(
+                            f"{check_ref} 的 unique_id={comp_uid!r} 与已有跨页单元的 "
+                            f"Unique ID={inherited_uid!r} 不一致"
+                        )
+                        continue
+                    comp_uid = inherited_uid
+                if not want_part:
+                    want_part = template.part_id
         seen_refs.add(ref)
         rotation = float(raw.get("rotation", _default_rotation(ref, template)) or 0)
         value = str(raw.get("value") if raw.get("value") is not None else template.value)
@@ -1827,7 +1864,7 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
             rotation=rotation, bbox=_bbox(template, rotation, template.mirror),
             mirror=template.mirror, final_ref=final_ref,
             template_part_id=(template.part_id if want_part else ""),
-            unique_id=str(raw.get("unique_id") or ""),
+            unique_id=comp_uid,
         ))
 
     if plan.errors:
@@ -2100,8 +2137,8 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
             continue
         if comp.existing:
             if relayout:
-                # 重新布局：位置真变了才写覆盖记录，没变就不动文件
-                was = ir.part_by_ref(comp.ref)
+                # 重新布局：按精确的 comp.part 比对（兼容跨页多单元同位号），位置真变了才写覆盖记录
+                was = comp.part
                 moved = (
                     was is None
                     or abs(was.x - comp.x) > 0.01
@@ -2110,7 +2147,7 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
                     or bool(was.mirror) != bool(comp.mirror)
                 )
                 if moved:
-                    ops.append({
+                    mv_op: dict[str, Any] = {
                         "op": "move_component",
                         "ref": comp.ref,
                         "x": comp.x,
@@ -2118,7 +2155,12 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
                         "rotation": comp.rotation,
                         "mirror": comp.mirror,
                         "region": region.label or region.id,
-                    })
+                    }
+                    if was is not None and getattr(was, "primitive_id", ""):
+                        mv_op["id"] = was.primitive_id
+                    if comp.template_part_id or (was is not None and getattr(was, "part_id", "")):
+                        mv_op["part_id"] = comp.template_part_id or was.part_id
+                    ops.append(mv_op)
             continue
         op = {
             "op": "add_component",
@@ -2195,7 +2237,15 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
     # 容器的子块**本身就是一个独立分区**，所以带孩子名的 slot 要按子块名登记，
     # 而不是统统记到容器名下——否则布线器以为它们同组，会把跨侧的长连接硬画成导线。
     direct_nets: set[str] = {str(n) for n in (spec.get("direct_nets") or []) if n}
+    from .patterns import is_synthesizable_flag_net
     flag_templates = {f.value for f in ir.flags}
+    has_pwr_flag = any(not is_gnd(v) for v in flag_templates)
+    has_gnd_flag = any(is_gnd(v) for v in flag_templates)
+    for nn in list(expected) + list(topology_nets):
+        if nn in flag_templates or not is_synthesizable_flag_net(nn):
+            continue
+        if (is_gnd(nn) and has_gnd_flag) or (not is_gnd(nn) and has_pwr_flag):
+            flag_templates.add(nn)
     slot_group_map, direct_nets = _template_group_map_and_direct_nets(
         plan.layout_report,
         group_specs if solver_mode == "template" else [],
@@ -2255,7 +2305,7 @@ def build_design_plan(project: Project, spec: dict[str, Any], route_nets: bool =
         # 否则重建后这些端口没有名字/没连上（曾导致跨页标签悬空）。
         # 这些 stub 是布完线才补的——必须避让已有导线/引脚（否则会和别的网短接，
         # 实测 U1 的 NRST 走线落到 KEY stub 端点，触发 L0.NET_CONFLICT）。
-        flag_nets = {f.value for f in ir.flags}
+        flag_nets = set(flag_templates)
         comp_bodies: list[tuple[str, tuple[float, float, float, float]]] = []
         for other in components:
             bb = body_bbox(other.part, other.rotation, other.mirror)

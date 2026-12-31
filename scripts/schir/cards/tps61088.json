@@ -1,0 +1,61 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "TPS61088",
+  "aliases": ["TPS61088RHL", "TPS61088RHLR", "TPS61088RHLT"],
+  "manufacturer": "Texas Instruments",
+  "category": "dcdc",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": [
+    "TI TPS61088 Datasheet (SLVSDF0): 2.7V~12V 10A Synchronous Boost Converter",
+    "Pin Functions: BOOT requires 100nF cap to SW; VCC internal LDO requires 2.2uF cap to AGND; EN active-high enable; NC pins floating"
+  ],
+  "pins": {
+    "VIN": {"function": "power_in", "note": "2.7~12V 主输入电源"},
+    "SW": {"function": "switch_node", "note": "Boost 开关节点，接来自 VIN 的功率电感与 BOOT 电容"},
+    "VOUT": {"function": "power_out", "note": "同步升压功率输出（最高 12.6V）"},
+    "BOOT": {"function": "bootstrap", "note": "对 SW 接 100nF 自举电容"},
+    "VCC": {"function": "power_out", "note": "内部 LDO 输出，需对地接 2.2uF 旁路电容"},
+    "FB": {"function": "feedback", "note": "1.204V 基准，接输出分压电阻"},
+    "EN": {"function": "enable", "active": "high", "note": "高电平使能"},
+    "FSW": {"function": "config", "note": "对地电阻设定开关频率"},
+    "MODE": {"function": "config", "note": "接地为 FPWM 模式，接高/电阻为 PFM 模式"},
+    "SS": {"function": "soft_start", "note": "外接对地电容设定软启动时间"},
+    "COMP": {"function": "compensation", "note": "外接串联 RC 补偿网络到地"},
+    "ILIM": {"function": "config", "note": "对地电阻设定峰值电流限制"},
+    "AGND": {"function": "ground"},
+    "PGND": {"function": "ground"},
+    "NC": {"function": "no_connect"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "BOOT",
+      "min": "47nF",
+      "to": "SW",
+      "confidence": "high",
+      "why": "手册：BOOT 与 SW 之间必须接 100nF 自举电容驱动同步整流上管"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VCC",
+      "min": "1uF",
+      "to": "GND",
+      "confidence": "high",
+      "why": "手册：内部 LDO 输出 VCC 必须对地接 2.2uF 陶瓷旁路电容"
+    },
+    {
+      "kind": "control_level",
+      "pin": "EN",
+      "expect": "high",
+      "confidence": "high",
+      "why": "手册：EN 高电平使能，拉低关断"
+    },
+    {
+      "kind": "no_connect",
+      "pin": "NC",
+      "confidence": "medium",
+      "why": "手册：NC 引脚无内部连接，建议悬空"
+    }
+  ]
+}

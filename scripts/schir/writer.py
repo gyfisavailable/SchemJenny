@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import logdoc
+from .ir import PAGE_SIZES, normalize_page_size, page_canvas_for_size
 from .project import PageRef, Project
 
 
@@ -258,6 +259,24 @@ def import_document_blocks(
     return backup
 
 
+def _frame_size_updates(page_size: str) -> dict[str, str]:
+    """返回把立创 EDA v4 动态图框切换到目标图纸规格所需的属性键值表。"""
+    key = normalize_page_size(page_size)
+    spec = PAGE_SIZES[key]
+    return {
+        "Size": key,
+        "Page Size": key,
+        "Width": str(int(spec["width"])),
+        "Height": str(int(spec["height"])),
+        "X Region Count": str(int(spec["x_regions"])),
+        "Y Region Count": str(int(spec["y_regions"])),
+        "Blade Width": str(int(spec["blade"])),
+        "Border": "1",
+        "Title Block": "1",
+        "Title Block Position": "3",
+    }
+
+
 def _frame_lines(
     frame: tuple[str, dict[str, Any], list[tuple[str, dict[str, Any]]], str, str],
     page_uuid: str,
@@ -267,6 +286,8 @@ def _frame_lines(
     project: Project,
     schematic_dir: str,
     next_ticket,
+    *,
+    page_size: str | None = None,
 ) -> list[str]:
     _old_id, component, children, _symbol, _device = frame
     comp_id = new_id(f"{page_uuid}:frame")
@@ -285,11 +306,16 @@ def _frame_lines(
     if boards:
         board = str(next(iter(boards.values())).get("title") or "")
 
+    size_updates = _frame_size_updates(page_size) if page_size else {}
+    seen_keys: set[str] = set()
     for old_child_id, child in children:
         child = dict(child)
         child["parentId"] = comp_id
         key = str(child.get("key") or "")
-        if key == "@Page Name":
+        seen_keys.add(key)
+        if key in size_updates:
+            child["value"] = size_updates[key]
+        elif key == "@Page Name":
             child["value"] = page_title
         elif key == "@Page No":
             child["value"] = str(page_no)
@@ -306,7 +332,86 @@ def _frame_lines(
         elif key in ("@Create Time", "@Update Time"):
             child["value"] = clock
         lines.append(record_line("ATTR", next_ticket(), new_id(f"{comp_id}:{old_child_id}"), child))
+
+    # 若模板图框缺少部分动态尺寸字段，补齐隐藏属性记录
+    for key, val in size_updates.items():
+        if key in seen_keys:
+            continue
+        lines.append(record_line(
+            "ATTR", next_ticket(), new_id(f"{comp_id}:size:{key}"),
+            {
+                "x": None, "y": None, "rotation": None,
+                "color": None, "fontFamily": None, "fontSize": None,
+                "fontWeight": None, "italic": None, "underline": None, "align": None,
+                "value": val, "keyVisible": False, "valueVisible": False,
+                "key": key, "fillColor": None, "parentId": comp_id,
+                "zIndex": None, "yAxisDirection": "up",
+            },
+        ))
     return lines
+
+
+def resize_page_frame(
+    project: Project,
+    page_key: str,
+    page_size: str,
+) -> dict[str, Any]:
+    """原地修改已有图页的图纸规格（A4 / A3 / A2 / A1），不改动任何电路器件与导线。"""
+    target_size = normalize_page_size(page_size)
+    ctx = load_page_context(project, page_key)
+    if ctx is None:
+        raise RuntimeError(f"找不到图页：{page_key}")
+    frame = _page_frame_info(ctx.block)
+    if frame is None:
+        raise RuntimeError(f"图页 {page_key} 没有可调整的图框组件")
+    comp_id, _comp, children, _sym, _dev = frame
+    by_key = {str(c.get("key") or ""): (cid, c) for cid, c in children}
+    old_size = str(
+        (by_key.get("Size") or ("", {}))[1].get("value")
+        or (by_key.get("Page Size") or ("", {}))[1].get("value")
+        or "A4"
+    ).strip().upper()
+    updates = _frame_size_updates(target_size)
+    new_lines: list[str] = []
+    ticket = ctx.max_ticket
+    changed = False
+    for key, val in updates.items():
+        existing = by_key.get(key)
+        if existing is not None:
+            cid, payload = existing
+            if str(payload.get("value") or "") == val:
+                continue
+            ticket += 1
+            np = dict(payload)
+            np["value"] = val
+            new_lines.append(record_line("ATTR", ticket, cid, np))
+            changed = True
+        else:
+            ticket += 1
+            new_lines.append(record_line(
+                "ATTR", ticket, new_id(f"{comp_id}:resize:{key}"),
+                {
+                    "x": None, "y": None, "rotation": None,
+                    "color": None, "fontFamily": None, "fontSize": None,
+                    "fontWeight": None, "italic": None, "underline": None, "align": None,
+                    "value": val, "keyVisible": False, "valueVisible": False,
+                    "key": key, "fillColor": None, "parentId": comp_id,
+                    "zIndex": None, "yAxisDirection": "up",
+                },
+            ))
+            changed = True
+    if new_lines:
+        append_page_lines(project, page_key, new_lines)
+    spec = PAGE_SIZES[target_size]
+    return {
+        "page": page_key,
+        "old_size": old_size,
+        "new_size": target_size,
+        "width": spec["width"],
+        "height": spec["height"],
+        "canvas_bounds": list(page_canvas_for_size(target_size)),
+        "changed": changed,
+    }
 
 
 def _page_uuid_map(project: Project) -> dict[str, tuple[str, str]]:
@@ -467,13 +572,16 @@ def create_page(
     project: Project,
     title: str | None = None,
     schematic_uuid: str | None = None,
+    page_size: str | None = None,
 ) -> PageRef:
     """在现有原理图下新建一张空白图页，并注册到工程索引。
 
-    会从第一张现有图页复制图纸/标题栏（SYMBOL + DEVICE + 图片 BLOB）和
-    页面底板组件；不复制任何电路器件/导线。不碰 PCB。
+    会从现有图页复制图纸/标题栏（SYMBOL + DEVICE + 图片 BLOB）和页面底板组件；
+    当指定 ``page_size``（如 ``"A3"`` / ``"A2"`` / ``"A1"``）时，优先复用工程中同规格图框，
+    否则自动调整图框尺寸属性。不复制任何电路器件/导线，不碰 PCB。
     索引会先备份；索引写入失败会删除新页文件。
     """
+    norm_size = normalize_page_size(page_size) if page_size else None
     schematic_dir = ""
     source_blocks: list[logdoc.DocBlock] = []
     page_block: logdoc.DocBlock | None = None
@@ -481,10 +589,32 @@ def create_page(
         first = project.pages[0]
         schematic_dir = first.schematic
         base_dir = os.path.dirname(first.path)
-        source_blocks = logdoc.split_documents(logdoc.load_records(first.path))
+        # 若指定了目标图纸尺寸且工程内已有同规格静态/动态图框，优先以其作图框来源
+        chosen_src = first
+        if norm_size:
+            for cand in project.pages:
+                try:
+                    cblocks = logdoc.split_documents(logdoc.load_records(cand.path))
+                    cpb = next((b for b in cblocks if b.doc_type == "SCH_PAGE"), None)
+                    cfr = _page_frame_info(cpb) if cpb else None
+                    if cfr:
+                        cps = next(
+                            (str(c.get("value") or "").strip().upper()
+                             for _, c in cfr[2] if c.get("key") in ("Size", "Page Size") and c.get("value")),
+                            "",
+                        )
+                        if cps == norm_size:
+                            chosen_src = cand
+                            break
+                except Exception:
+                    continue
+        source_blocks = logdoc.split_documents(logdoc.load_records(chosen_src.path))
         page_block = next((b for b in source_blocks if b.doc_type == "SCH_PAGE"), None)
-        head = page_block.head if page_block else {}
-        meta = page_block.state().get(("META", "META")) if page_block else {}
+        first_blocks = (source_blocks if chosen_src is first
+                        else logdoc.split_documents(logdoc.load_records(first.path)))
+        first_pb = next((b for b in first_blocks if b.doc_type == "SCH_PAGE"), None)
+        head = first_pb.head if first_pb else (page_block.head if page_block else {})
+        meta = first_pb.state().get(("META", "META")) if first_pb else {}
         schematic_uuid = schematic_uuid or str((meta or {}).get("schematic") or "")
         if not schematic_uuid:
             # 兜底：从索引 profile.schematics 找目录名对应的 UUID
@@ -576,6 +706,7 @@ def create_page(
         lines.extend(_frame_lines(
             frame, page_uuid, page_title, n, page_count,
             project, schematic_dir, next_ticket,
+            page_size=norm_size,
         ))
 
     with open(page_path, "w", encoding="utf-8", newline="") as fh:

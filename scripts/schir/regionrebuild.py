@@ -26,7 +26,7 @@ from . import build_ir
 from .autopart import InferredPartition, _part_box
 from .conn import solve
 from .edit import apply_edits, plan_edits
-from .ir import Region, region_size_for_pins
+from .ir import Region, page_canvas_for_size, recommend_page_size, region_size_for_pins
 from .modinterf import ModuleInterface, module_interfaces
 from .modreplace import replace_module
 from .project import Project
@@ -48,6 +48,7 @@ class RebuildPlan:
     need: tuple[float, float] | None = None
     target_page: str = ""
     new_page: bool = False
+    page_size: str = ""
     new_label: str = ""
     bbox: tuple[float, float, float, float] | None = None
     area: tuple[float, float, float, float] | None = None
@@ -61,6 +62,7 @@ class RebuildPlan:
             "ok": self.ok, "page": self.page, "region": self.region,
             "refs": self.refs, "need": list(self.need) if self.need else None,
             "target_page": self.target_page, "new_page": self.new_page,
+            "page_size": self.page_size,
             "new_label": self.new_label,
             "bbox": list(self.bbox) if self.bbox else None,
             "area": list(self.area) if self.area else None,
@@ -75,11 +77,21 @@ def _resolve_region(ir, page: str, ref: str) -> Region | None:
 
 
 def _page_bounds(ir, page: str) -> tuple[float, float, float, float] | None:
+    pb = ir.page_bounds(page) if hasattr(ir, "page_bounds") else None
     regs = [r for r in ir.regions if r.page == page]
-    if not regs:
+    if not regs and pb is None:
         return None
-    return (min(r.x1 for r in regs), min(r.y1 for r in regs),
-            max(r.x2 for r in regs), max(r.y2 for r in regs))
+    if pb is None:
+        return (min(r.x1 for r in regs), min(r.y1 for r in regs),
+                max(r.x2 for r in regs), max(r.y2 for r in regs))
+    if not regs:
+        return pb
+    return (
+        min(pb[0], min(r.x1 for r in regs)),
+        min(pb[1], min(r.y1 for r in regs)),
+        max(pb[2], max(r.x2 for r in regs)),
+        max(pb[3], max(r.y2 for r in regs)),
+    )
 
 
 def _rect_hits(x: float, y: float, w: float, h: float, ir, page: str) -> bool:
@@ -164,7 +176,9 @@ def _build_spec(project, page: str, refs: list[str], ir, nl,
     # 引脚 → 内部别名。多单元芯片在封装上引脚应无重叠；真遇到重叠就明确报错，
     # 不能猜 unit，否则重建会静默接到错误单元。
     pin_alias: dict[tuple[str, str], str] = {}
+    in_parts_keys: set[tuple[str, str, str]] = set()
     for part in parts:
+        in_parts_keys.add((part.ref, part.part_id, part.primitive_id))
         alias = aliases[part.primitive_id or f"{part.ref}:{part.part_id}"]
         for pin in part.pins:
             key = (part.ref, str(pin.number))
@@ -173,6 +187,25 @@ def _build_spec(project, page: str, refs: list[str], ir, nl,
                 raise ValueError(
                     f"位号 {part.ref} 的多个单元共用引脚 {pin.number}，无法唯一映射重建网表")
             pin_alias[key] = alias
+
+    # 同板其它页/其它分区的同位号子单元引脚：重建本区时应跳过，不能当作未知引脚报错。
+    other_unit_pins: set[tuple[str, str]] = set()
+    for part in ir.real_parts:
+        if part.ref not in by_ref:
+            continue
+        if (part.ref, part.part_id, part.primitive_id) in in_parts_keys:
+            continue
+        for pin in part.pins:
+            other_unit_pins.add((part.ref, str(pin.number)))
+
+    from .chipcheck import shared_unique_id_for_ref
+    board_scope = ""
+    if project is not None and page:
+        pg_obj = next((p for p in getattr(project, "pages", ()) or () if p.key == page), None)
+        if pg_obj is not None:
+            board_scope = str(getattr(pg_obj, "board", "") or getattr(pg_obj, "schematic", "") or "")
+    if not board_scope:
+        board_scope = page.split("/", 1)[0] if "/" in page else page
 
     components: list[dict[str, Any]] = []
     for ref in sorted(by_ref):
@@ -184,9 +217,11 @@ def _build_spec(project, page: str, refs: list[str], ir, nl,
                 unique_id = str(part.properties.get("Unique ID") or "").strip()
                 if unique_id:
                     break
+            if not unique_id and hasattr(ir, "parts"):
+                unique_id = shared_unique_id_for_ref(ir, ref, target_page=page)
             if not unique_id:
                 unique_id = hashlib.sha1(
-                    f"rebuild:{page}:{ref}".encode("utf-8")).hexdigest()[:8]
+                    f"rebuild:{board_scope}:{ref}".encode("utf-8")).hexdigest()[:8]
         for part in group:
             alias = aliases[part.primitive_id or f"{ref}:{part.part_id}"]
             item: dict[str, Any] = {
@@ -199,23 +234,29 @@ def _build_spec(project, page: str, refs: list[str], ir, nl,
                 item["unique_id"] = unique_id
             components.append(item)
 
-    def mapped(pin: str) -> str:
-        ref, num = pin.rsplit("-", 1)
-        if ref not in by_ref:
-            return pin
-        alias = pin_alias.get((ref, num))
-        if alias is None:
-            raise ValueError(f"找不到 {ref}.{num} 对应单元，无法重建网表")
-        return f"{alias}.{num}"
+    def _collect_inside(pins: list[str]) -> list[str]:
+        inside: list[str] = []
+        for x in pins:
+            ref, num = x.rsplit("-", 1)
+            if ref not in by_ref:
+                continue
+            alias = pin_alias.get((ref, num))
+            if alias is not None:
+                inside.append(f"{alias}.{num}")
+            elif (ref, num) in other_unit_pins:
+                continue
+            else:
+                raise ValueError(f"找不到 {ref}.{num} 对应单元，无法重建网表")
+        return inside
 
     nets: dict[str, list[str]] = {}
     for name, pins in nl.nets.items():
-        inside = [mapped(x) for x in pins if x.rsplit("-", 1)[0] in by_ref]
+        inside = _collect_inside(pins)
         if inside:
             nets[name] = inside
     ni = 0
     for group in nl.unnamed:
-        inside = [mapped(x) for x in group if x.rsplit("-", 1)[0] in by_ref]
+        inside = _collect_inside(group)
         if len(inside) >= 2:
             name = f"REG_N{ni}"
             while name in nets:
@@ -295,14 +336,22 @@ def plan_rebuild(project, page: str, region_ref: str,
         plan.bbox = (x, y, x + need_w, y + need_h)
     else:
         plan.new_page = True
-        # 新页：用同 label 的大分区（整页式宽裕）
-        x, y = 10.0, 20.0
-        w = max(need_w, 1000.0)
-        h = max(need_h, 600.0)
+        # 新页：按所需宽高与引脚数自动挑选 A4 / A3 / A2 / A1，用整页式宽裕大分区
+        target_sz = recommend_page_size(
+            total_pins=pins,
+            partition_count=1,
+            min_width=need_w + 20.0,
+            min_height=need_h + 20.0,
+        )
+        plan.page_size = target_sz
+        cx1, cy1, cx2, cy2 = page_canvas_for_size(target_sz)
+        x, y = cx1, cy1
+        w = max(need_w, min(cx2 - cx1, max(1000.0, need_w)))
+        h = max(need_h, min(cy2 - cy1, max(600.0, need_h)))
         plan.bbox = (x, y, x + w, y + h)
         plan.new_label = region.label or region.id
         plan.warnings.append(
-            f"当前页放不下 {need_w:g}×{need_h:g} 的分区，将自动新建图页")
+            f"当前页放不下 {need_w:g}×{need_h:g} 的分区，将自动新建 {target_sz} 图页")
     a = plan.bbox
     plan.area = (a[0] + AREA_INSET, a[1] + AREA_INSET, a[2] - AREA_INSET, a[3] - AREA_INSET)
     plan.ok = True
@@ -330,7 +379,7 @@ def rebuild_region(project, page: str, region_ref: str, cards_dir: str,
         # 1) 目标分区框：同页找空位 / 新页
         target_page = plan.target_page
         if plan.new_page:
-            pg = create_page(project, title=None)
+            pg = create_page(project, title=None, page_size=plan.page_size or None)
             target_page = pg.key
             new_page_path = pg.path
             project = Project.open(idx).for_page(page)
@@ -355,6 +404,7 @@ def rebuild_region(project, page: str, region_ref: str, cards_dir: str,
             and c.region_id == current_region.id
         ]
         spec = _build_spec(project, page, plan.refs, ir, nl, parts=current_parts)
+        spec["old_part_ids"] = [p.primitive_id for p in current_parts if p.primitive_id]
         spec["target_page"] = target_page
         spec["area"] = list(plan.area)
         res = replace_module(project, spec, cards_dir, apply=True)

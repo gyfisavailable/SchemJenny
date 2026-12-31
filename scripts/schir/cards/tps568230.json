@@ -1,0 +1,67 @@
+{
+  "schema": "schemjenny.device_card/1",
+  "part": "TPS568230",
+  "aliases": ["TPS568230RJE", "TPS568230RJER", "TPS568230RJET"],
+  "manufacturer": "Texas Instruments",
+  "category": "dcdc",
+  "reviewed": true,
+  "confidence": "high",
+  "sources": [
+    "TI TPS568230 Datasheet (SLVSET8): 4.5V~18V 8A Synchronous D-CAP3 Buck Converter",
+    "Pin Functions: BST requires 100nF bootstrap capacitor to SW; VCC internal 5V LDO requires 1uF decoupling cap to AGND/GND",
+    "Pin Functions: EN active-high enable with internal pulldown; PGOOD open-drain output; NC pins 10/16 must remain floating"
+  ],
+  "pins": {
+    "VIN": {"function": "power_in", "note": "4.5~18V 主输入电源"},
+    "SW": {"function": "switch_node", "note": "开关节点，接功率电感与 BST 自举电容"},
+    "BST": {"function": "bootstrap", "note": "对 SW 接 100nF 自举电容（可串 0Ω 调速电阻）"},
+    "VCC": {"function": "power_out", "note": "内部 5V LDO 输出，需对 AGND/GND 接 1uF 旁路电容"},
+    "FB": {"function": "feedback", "note": "0.6V 基准，接输出分压电阻"},
+    "EN": {"function": "enable", "active": "high", "note": "高电平使能，内部下拉"},
+    "SS": {"function": "soft_start", "note": "外接对地电容设定软启动时间"},
+    "MODE": {"function": "config", "note": "从 VCC 分压设定开关频率与 Eco/FCCM 模式"},
+    "PGOOD": {"function": "power_good", "note": "开漏输出，使用时需上拉"},
+    "AGND": {"function": "ground"},
+    "GND": {"function": "ground"},
+    "EP": {"function": "ground"},
+    "NC": {"function": "no_connect"}
+  },
+  "requirements": [
+    {
+      "kind": "decoupling",
+      "pin": "BST",
+      "min": "47nF",
+      "to": "SW",
+      "confidence": "high",
+      "why": "手册：BST 与 SW 之间必须接 100nF 自举电容为高边 MOSFET 驱动供电"
+    },
+    {
+      "kind": "decoupling",
+      "pin": "VCC",
+      "min": "470nF",
+      "to": "GND",
+      "confidence": "high",
+      "why": "手册：内部 5V LDO 输出 VCC 必须对地接 1uF 陶瓷旁路电容保证驱动与控制稳压"
+    },
+    {
+      "kind": "control_level",
+      "pin": "EN",
+      "expect": "high",
+      "confidence": "high",
+      "why": "手册：EN 高电平使能且内部下拉，悬空或接地将关断输出"
+    },
+    {
+      "kind": "pull",
+      "pin": "PGOOD",
+      "direction": "up",
+      "confidence": "medium",
+      "why": "PGOOD 为开漏输出，使用时需接上拉电阻"
+    },
+    {
+      "kind": "no_connect",
+      "pin": "NC",
+      "confidence": "medium",
+      "why": "手册：NC 引脚无内部连接，建议悬空"
+    }
+  ]
+}

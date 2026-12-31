@@ -30,8 +30,11 @@ POWER_WORDS = {
     "DVDDIO", "VCCIO",
 }
 
-#: 形如 ``3V3`` / ``+12V`` / ``5V``，或带字母前缀的 ``D3V3`` 这类电源名。
-_RAIL_NUM_RE = re.compile(r"^\+?\d+V\d*$|^[A-Z]{1,4}\d+V\d+$")
+#: 形如 ``3V3`` / ``+12V`` / ``+24V`` / ``-5V`` / ``3.3V`` / ``5V``，或带字母前缀的 ``D3V3`` 这类电源名。
+_RAIL_NUM_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?V\d*$|^[A-Z]{1,4}\d+V\d+$")
+
+#: 模拟参考/偏置电压（习惯用网名标签而非电源旗标表示）。
+_ANALOG_REF_NAMES = {"VREF", "VBIAS", "VCM", "VMID"}
 
 
 def is_power(net: str) -> bool:
@@ -39,6 +42,20 @@ def is_power(net: str) -> bool:
     if not up:
         return False
     return up in POWER_WORDS or bool(_RAIL_NUM_RE.match(up))
+
+
+def is_synthesizable_flag_net(net: str) -> bool:
+    """判断该网络是否适合在工程缺少同名旗标时，克隆同极性电源/地旗标符号自动生成。
+
+    - 供电轨（``+12V``/``+24V``/``+3V3``/``1V8``/``VIN``/``VBUS``/``VBAT``/``VCC``/``VDD`` 等）
+      与接地轨（``GND``/``AGND``/``PGND``/``DGND``/``VSS`` 等）返回 True；
+    - 模拟参考/偏置（``VREF``/``VBIAS``/``VCM``/``VMID``）与普通信号网返回 False，
+      仍保持网名标签风格，不强行换成电源旗标。
+    """
+    up = str(net or "").strip().upper()
+    if not up or up in _ANALOG_REF_NAMES:
+        return False
+    return is_gnd(up) or is_power(up)
 
 
 @dataclass

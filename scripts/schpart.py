@@ -27,10 +27,19 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts"))
 
-from schir import Project, build_ir                          # noqa: E402
+from schir import (                                           # noqa: E402
+    PAGE_SIZES,
+    PAGE_SIZE_ORDER,
+    Project,
+    build_ir,
+    normalize_page_size,
+    page_canvas_for_size,
+    recommend_page_size,
+)
 from schir.autopart import infer_partitions, overlapping_pairs  # noqa: E402
 from schir.edit import apply_edits, plan_edits              # noqa: E402
 from schir.funcpart import layout_primary_bboxes, plan_primary_partitions  # noqa: E402
+from schir.writer import resize_page_frame                   # noqa: E402
 
 
 def _print_primary_plan(plan) -> None:
@@ -94,7 +103,10 @@ def main() -> int:
     ap.add_argument("--split-apply", action="store_true",
                     help="配合 --plan --yes：删除页面旧大框与旧导线/旗标，按功能规划写入多个新一级分区框（保留既有器件）")
     ap.add_argument("--emit-specs", help="配合 --plan：将每个新一级分区的纯网表 spec_*.json 导出到指定目录")
-    ap.add_argument("--canvas", help="可选画布范围 x1,y1,x2,y2（默认 15,180,1160,815）")
+    ap.add_argument("--size", choices=["A4", "A3", "A2", "A1", "auto"],
+                    help="配合 --plan：按指定图纸尺寸规划画布（auto 时自动在 A4 放不下时推荐升级 A3/A2）；"
+                         "配合 --split-apply --yes 会先自动放大图框再拆框")
+    ap.add_argument("--canvas", help="可选画布范围 x1,y1,x2,y2（默认按当前/目标图纸自动读取）")
     ap.add_argument("--json", help="把输出写为 JSON")
     ap.add_argument("--apply", action="store_true", help="把分区写成 RECT 框")
     ap.add_argument("--yes", action="store_true")
@@ -123,15 +135,55 @@ def main() -> int:
             if pt.page == args.page:
                 parts_list_by_ref.setdefault(pt.ref, []).append(pt)
         parts_by_ref = {ref: plist[0] for ref, plist in parts_list_by_ref.items()}
+
+        cur_frame = ir.page_frame_info(args.page)
+        cur_size = cur_frame["size"]
+        page_real_parts = [pt for plist in parts_list_by_ref.values() for pt in plist]
+        total_pins = sum(len(pt.pins) for pt in page_real_parts)
+        max_part_pins = max((len(pt.pins) for pt in page_real_parts), default=0)
+        part_count = len(plan.get("primary_partitions") or [])
+        rec_size = recommend_page_size(
+            total_pins=total_pins,
+            partition_count=part_count,
+            max_part_pins=max_part_pins,
+        )
+        plan["page_size"] = {
+            "current": cur_size,
+            "current_width": cur_frame["width"],
+            "current_height": cur_frame["height"],
+            "recommended": rec_size,
+        }
+        target_size: str | None = None
+        if args.size == "auto":
+            # 仅在推荐规格严格大于当前规格时自动升级，不自动缩小已有大纸张
+            cur_idx = PAGE_SIZE_ORDER.index(cur_size) if cur_size in PAGE_SIZE_ORDER else 0
+            rec_idx = PAGE_SIZE_ORDER.index(rec_size)
+            if rec_idx > cur_idx:
+                target_size = rec_size
+        elif args.size:
+            target_size = normalize_page_size(args.size)
+        if target_size:
+            plan["page_size"]["target"] = target_size
+
         if args.canvas:
             canvas = tuple(float(v) for v in args.canvas.split(","))
+        elif target_size:
+            canvas = page_canvas_for_size(target_size)
         else:
-            canvas = (15.0, 180.0, 1160.0, 815.0)
+            canvas = ir.page_bounds(args.page, margin=5.0)
         bboxes = layout_primary_bboxes(plan, canvas, parts_by_ref)
         for p in plan.get("primary_partitions") or []:
             if p["id"] in bboxes:
                 p["bbox"] = bboxes[p["id"]]
         _print_primary_plan(plan)
+        print(
+            f"图纸规格：当前 {cur_size}（{cur_frame['width']:g}×{cur_frame['height']:g}），"
+            f"按规模（{len(parts_list_by_ref)} 件 / {total_pins} 脚 / {part_count} 区）推荐 {rec_size}"
+            + (f" → 本次规划采用 {target_size}（{PAGE_SIZES[target_size]['width']:g}×{PAGE_SIZES[target_size]['height']:g}）"
+               if target_size else "")
+        )
+        if not target_size and cur_size in PAGE_SIZE_ORDER and PAGE_SIZE_ORDER.index(rec_size) > PAGE_SIZE_ORDER.index(cur_size):
+            print(f"提示：当前 {cur_size} 画布偏紧，建议加 --size {rec_size}（或 --size auto）放大图纸后再拆分。")
         if bboxes:
             print("规划一级分区框：")
             for p in plan.get("primary_partitions") or []:
@@ -189,6 +241,14 @@ def main() -> int:
             if plan.get("decision") != "split":
                 print(f"当前页规划结论为 {plan.get('decision')}，无需拆框。")
                 return 0
+            if target_size and target_size != cur_size:
+                rres = resize_page_frame(project, args.page, target_size)
+                print(
+                    f"已自动升级图页图纸：{rres['page']} {rres['old_size']} -> {rres['new_size']}"
+                    f"（{rres['width']:g}×{rres['height']:g}）"
+                )
+                project = Project.open(args.project)
+                ir = build_ir(project)
             ops: list[dict] = []
             # 1) 删除旧大框（force=True 保留所有既有器件），2) 删除整页旧导线（防止跨新框残留）；
             # 注意：不在此处删光旧旗标，保留 AGND/VDD_LDO/VCC 等页面专属旗标模板供各分区 schdesign 克隆，

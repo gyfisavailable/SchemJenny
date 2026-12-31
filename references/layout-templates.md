@@ -86,6 +86,9 @@ AI：选模板 + 把器件分配到具名槽位（谁在哪个槽）
 
 | 模板 | 槽位 | 语义 | 布局方式 |
 |---|---|---|---|
+| `buck_converter` | 无（纯网表自动推导） | **Buck 同步/异步降压电源功率流**：左 `VCC`/`VIN`+`Cin` 与控制阶梯，右 `BST`+`SW`+续流二极管+`L`+`FB`+`Cout`+`PGOOD` | buck_converter |
+| `boost_converter` | 无（纯网表自动推导） | **Boost 异步/同步升压电源功率流**：左 `Cin` 抬升至顶部母线，芯片上方水平电感 `L(VIN↔SW)`，右接整流二极管或芯片 `VOUT` 引脚群 + `FB` + `Cout` | boost_converter |
+| `buck_boost_converter` | 无（纯网表自动推导） | **四开关 Buck-Boost 升降压功率流**（如 TPS63020）：芯片正上方拱架电感 `L(L1↔L2)`，左 `VIN`/`Cin`+控制阶梯，右 `VOUT`/`FB`/`Cout`+`PG` | buck_boost_converter |
 | `chip_core` | `chip` | 主芯片居中，其余组围着它拼装 | slots |
 | `chip_container` | `chip` + `children` | **芯片容器**：外围子块按信号脚所在侧自动分配，优先级抢占 + 就近降级 | chip_container |
 | `chip_container_below` | `chip` + `children` | 同上，但只接电源的子块统一放到芯片正下方 | chip_container |
@@ -1093,6 +1096,20 @@ python probe/reset_page.py "<工程.eprj3>" --title P5 --region "MCU Test" \
 python "<skill-dir>/scripts/schdesign.py" "<工程.eprj3>" \
     --spec design.json --apply --yes
 ```
+
+## 开关电源功率流模板（`buck_converter` / `boost_converter` / `buck_boost_converter`）
+
+开关电源无需手工写 `layout_groups` 或槽位：先用 `scripts/schsym.py` 将原库芯片符号按功能重排为左入右出（或四开关 `L1`/`L2` 顶部双桥脚），再将纯网表交给 `schdesign.py`，`autoplan.py` 会按电感 `L` 与开关节点的连接拓扑唯一自动判定：
+
+| 模板 | 纯网表自动判据 | 典型能量流几何 | 已实测真实 LCSC 芯片（全部评级 A / 0 交叉） |
+|---|---|---|---|
+| `buck_converter` | `L` 接 `SW ↔ VOUT`（`VOUT ≠ VIN`） | 左 `VCC`/`VIN`+`Cin`（紧凑 5~9 脚自动上抬避让控制脚）+ 下方控制阶梯（支持 `COMP` 串联 RC）→ 芯片 → 右 `BST` + `SW` + 可选异步续流二极管（`FB` 自动绕底避让） + `L` → `FB` 分压（可选 `Cff`）→ `Cout` + `PGOOD` | `TPS568230`、`MP1584`、`TPS5430`、`LM2596`、`SY8089`、`TPS563201` |
+| `boost_converter` | `L` 接 `VIN ↔ SW` | 左 `Cin` 抬升至顶部母线（有 `VCC` 旁路时 `VIN` 从旁路外侧绕升）→ 芯片正上方电感 `L` → 异步右接水平整流二极管 `D(SW→VOUT)` 或同步由芯片独立 `VOUT` 引脚群出线 → `FB` → `Cout` | `MT3608`、`XL6009`、`TPS61088` |
+| `buck_boost_converter` | `L` 跨接同芯片双桥脚 `L1/SW1 ↔ L2/SW2` | 芯片正上方电感 `L` 对称拱接左上 `L1` 与右上 `L2`；左中 `VIN/VINA`+`Cin` + 下方控制阶梯；右中 `VOUT` → `FB` → `Cout` + 下方 `PG` | `TPS63020` |
+
+布线与视觉细节均由脚本自动处理：
+- 工程中尚无的输入/输出供电轨（如 `+12V`/`+24V`/`VBAT`）自动克隆同极性电源旗标并写入 `Name` 与 `Global Net Name`，母线端头直接挂旗标；
+- `BST`/`SW`/`FB`/`EN`(本地分压)/`SS`/`MODE`/`COMP`/`L1`/`L2`、`VCC`(单电容旁路) 等单芯片局部无源直连网自动省略多余导线网名，仅保留跨段供电（如 `VREG5`）与状态输出（如 `PGOOD_5V`/`PG_3V3`）。
 
 ## 边界
 

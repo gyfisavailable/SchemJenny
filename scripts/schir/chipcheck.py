@@ -64,6 +64,98 @@ def _identity(part) -> tuple[str, str]:
     return (str(pr.get("Device") or ""), str(pr.get("Manufacturer Part") or ""))
 
 
+def is_compatible_multi_unit(
+    existing_parts: list[Any],
+    candidate_part: Any,
+) -> tuple[bool, str]:
+    """判断 ``candidate_part`` 能否作为 ``existing_parts`` 同一颗芯片的新增子单元/Bank。
+
+    与 ``l0._is_multipart_chip`` 和 ``group_problems`` 口径完全一致：
+    1. ``Device`` / ``Manufacturer Part`` 一致（至少有一个非空且不冲突）；
+    2. ``part_id`` 不与已有单元重复（同一子单元/Bank 不能放两份）；
+    3. 引脚号集合与所有已有单元完全互斥（同一物理引脚不能出现在两个单元里）。
+    """
+    if not existing_parts:
+        return True, ""
+    all_parts = list(existing_parts) + [candidate_part]
+    devices = {str((p.properties or {}).get("Device") or "").strip() for p in all_parts} - {""}
+    mparts = {str((p.properties or {}).get("Manufacturer Part") or "").strip() for p in all_parts} - {""}
+    if len(devices) > 1:
+        return False, f"Device 不一致（{', '.join(sorted(devices))}）"
+    if len(mparts) > 1:
+        return False, f"Manufacturer Part 不一致（{', '.join(sorted(mparts))}）"
+    if not devices and not mparts:
+        return False, "缺少 Device / Manufacturer Part 信息，无法确认为同一颗多单元芯片"
+
+    cand_pid = str(getattr(candidate_part, "part_id", "") or "").strip()
+    for p in existing_parts:
+        prev_pid = str(getattr(p, "part_id", "") or "").strip()
+        if cand_pid and prev_pid and cand_pid == prev_pid:
+            return False, f"子单元 {cand_pid} 已存在于 {getattr(p, 'page', '')}"
+
+    existing_pins: dict[str, str] = {}
+    for p in existing_parts:
+        for pin in getattr(p, "pins", ()) or ():
+            num = str(getattr(pin, "number", "") or "").strip()
+            if num:
+                existing_pins[num] = getattr(p, "page", "")
+    overlap = sorted({
+        str(getattr(pin, "number", "") or "").strip()
+        for pin in getattr(candidate_part, "pins", ()) or ()
+        if str(getattr(pin, "number", "") or "").strip() in existing_pins
+    })
+    if overlap:
+        sample = "、".join(overlap[:5]) + ("…" if len(overlap) > 5 else "")
+        return False, f"引脚 {sample} 与已有单元重叠"
+    return True, ""
+
+
+def same_board_parts_by_ref(
+    ir: Any,
+    ref: str,
+    target_page: str = "",
+) -> list[Any]:
+    """返回与 ``target_page`` 属于同一块板（或同原理图）的同位号真实器件列表。"""
+    proj = getattr(ir, "project", None)
+    page_board: dict[str, str] = {}
+    page_sch: dict[str, str] = {}
+    if proj is not None:
+        for pg in getattr(proj, "pages", ()) or ():
+            page_board[pg.key] = str(getattr(pg, "board", "") or "")
+            page_sch[pg.key] = str(getattr(pg, "schematic", "") or "")
+    target_board = page_board.get(target_page, "")
+    target_sch = page_sch.get(target_page, "") or (
+        target_page.split("/", 1)[0] if "/" in target_page else ""
+    )
+    out: list[Any] = []
+    for p in getattr(ir, "real_parts", ()) or ():
+        if p.ref != ref:
+            continue
+        if target_page:
+            pb = page_board.get(p.page, "")
+            ps = page_sch.get(p.page, "") or (p.page.split("/", 1)[0] if "/" in p.page else "")
+            if target_board and pb:
+                if pb != target_board:
+                    continue
+            elif target_sch and ps and ps != target_sch:
+                continue
+        out.append(p)
+    return out
+
+
+def shared_unique_id_for_ref(
+    ir: Any,
+    ref: str,
+    target_page: str = "",
+) -> str:
+    """查找同板上同位号已有单元的 Unique ID（用于跨页多单元绑定同一物理封装）。"""
+    for p in same_board_parts_by_ref(ir, ref, target_page=target_page):
+        uid = str((p.properties or {}).get("Unique ID") or "").strip()
+        if uid:
+            return uid
+    return ""
+
+
 def chip_groups(project, board: str | None = None) -> list[ChipGroup]:
     """按 (板, 位号) 把同一颗芯片的多个单元归成一组。"""
     if board:

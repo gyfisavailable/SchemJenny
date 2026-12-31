@@ -201,8 +201,10 @@ def plan_edits(project: Project, spec: dict[str, Any]) -> EditPlan:
         region_ref = str(raw.get("region") or default_region or "").strip()
 
         if kind == "add_region":
+            page_bounds = ir.page_bounds(page_key)
             region, recs, zbase = _plan_add_region(
-                page_key, raw, regions + pending_regions, zbase, ticket, idx, plan
+                page_key, raw, regions + pending_regions, zbase, ticket, idx, plan,
+                bounds=page_bounds,
             )
             if region:
                 pending_regions.append(region)
@@ -292,14 +294,21 @@ def plan_edits(project: Project, spec: dict[str, Any]) -> EditPlan:
             continue
 
         if kind == "move_component":
-            recs, ref, err = _plan_move_component(
+            recs, ref, moved_pid, err = _plan_move_component(
                 ctx, ir, raw, region_ref, ticket, idx
             )
             if err:
                 plan.errors.append(err)
                 continue
             records.extend(recs)
-            plan.expected_moves[ref] = {
+            move_key = (
+                ref if (ref and ref not in plan.expected_moves)
+                else f"{ref}#{moved_pid or idx}"
+            )
+            plan.expected_moves[move_key] = {
+                "ref": ref,
+                "id": moved_pid,
+                "part_id": str(raw.get("part_id") or ""),
                 "x": float(raw.get("x")), "y": float(raw.get("y")),
                 "rotation": float(raw.get("rotation") or 0),
                 "mirror": bool(raw.get("mirror")),
@@ -393,31 +402,42 @@ def plan_edits(project: Project, spec: dict[str, Any]) -> EditPlan:
             continue
 
         if kind == "add_component":
-            # 该分区在这一批里先被 clear_region 清空过 → 同名位号可以重建；
-            # 若原器件在别的已清空分区（如 clear + remove + 新建分区重建整页电路），
-            # 且该位号所有实例都在已清空分区里，同样允许重建。
+            # 该分区在这一批里先被 clear_region 清空过 → 分区内同名位号会被清理；
+            # 同时支持多单元/多 Bank 芯片跨页或同批放置不同子单元（如 LM324.1/.3、BANK500/BANK501）。
             ref0 = str(raw.get("ref") or "").strip()
+            raw = {**raw, "_cleared_regions": set(cleared_regions)}
             if region.id in cleared_regions:
-                raw = {**raw, "_region_cleared_before": True}
+                raw["_region_cleared_before"] = True
             elif ref0:
                 old_parts = [p for p in ir.parts
                              if p.ref == ref0 and p.page == page_key and p.is_real]
                 if old_parts and all(p.region_id in cleared_regions for p in old_parts):
-                    raw = {**raw, "_region_cleared_before": True}
+                    raw["_region_cleared_before"] = True
             _tpl_part, _tpl_ref, _tpl_err = _resolve_add_template(ir, raw)
             if _tpl_err or _tpl_part is None:
                 plan.errors.append(f"operations[{idx}] {_tpl_err}")
                 continue
             new_part_id = str(_tpl_part.part_id or "")
-            prev_parts = plan.expected_ref_parts.get(
-                str(raw.get("ref") or "").strip() or _tpl_ref, set())
-            if str(raw.get("ref") or "").strip() in plan.expected_refs:
-                # 同一位号再次 add：只允许多单元器件的不同单元（同符号前缀、
-                # part_id 不同）；其余仍是位号重复。
-                prefix = new_part_id.rsplit(".", 1)[0] if "." in new_part_id else ""
-                ok_multi = bool(prefix) and all(
-                    p != new_part_id and p.rsplit(".", 1)[0] == prefix
-                    for p in prev_parts)
+            eff_ref = ref0 or _tpl_ref
+            prev_parts = plan.expected_ref_parts.get(eff_ref, set())
+            if ref0 and ref0 in plan.expected_refs:
+                # 同一位号再次 add：只允许多单元/多 Bank 器件的不同子单元（同 Device 且引脚不重叠，
+                # 兼容 BANK500/BANK501 这类不含 '.' 的命名 Bank 符号）。
+                from .chipcheck import is_compatible_multi_unit
+                prev_tpls = [
+                    p for p in ir.real_parts
+                    if p.part_id in prev_parts
+                    and ((p.properties or {}).get("Device") == (_tpl_part.properties or {}).get("Device")
+                         or p.ref == _tpl_part.ref)
+                ]
+                by_pid_prev = {p.part_id: p for p in prev_tpls}
+                ok_multi, _reason = is_compatible_multi_unit(list(by_pid_prev.values()), _tpl_part)
+                if not ok_multi:
+                    prefix = new_part_id.rsplit(".", 1)[0] if "." in new_part_id else ""
+                    ok_multi = bool(prefix) and all(
+                        p != new_part_id and p.rsplit(".", 1)[0] == prefix
+                        for p in prev_parts
+                    )
                 if not ok_multi:
                     plan.errors.append(
                         f"operations[{idx}] 同一批操作里位号重复：{raw.get('ref')}")
@@ -659,6 +679,7 @@ def _plan_add_region(
     ticket: int,
     idx: int,
     plan: EditPlan,
+    bounds: tuple[float, float, float, float] = PAGE_BOUNDS,
 ) -> tuple[Region | None, list[str], int]:
     bbox = _bbox(raw.get("bbox"))
     tier = ""
@@ -682,11 +703,12 @@ def _plan_add_region(
                 plan.errors.append(f"operations[{idx}] position 必须是 [x,y]")
                 return None, [], zbase
         else:
-            found = _find_free_position(existing, width, height)
+            found = _find_free_position(existing, width, height, bounds=bounds)
             if found is None:
                 plan.errors.append(
                     f"operations[{idx}] 当前页放不下 {tier} 分区框（{width:g}×{height:g}）；"
-                    f"请用 schpage.py --pins {pins} 新建图页"
+                    f"请用 schpage.py --resize {page} --size A3 --apply --yes 放大当前图页，"
+                    f"或用 schpage.py --pins {pins} --size auto 新建更大图页"
                 )
                 return None, [], zbase
             px, py = found
@@ -798,12 +820,31 @@ def _plan_add_component(
         value = template.value
 
     ref = str(raw.get("ref") or "").strip() or _next_ref(ir, template_ref)
-    # 同一批操作里**先前已有 clear_region 清空了这个分区**时，同名器件会被删掉，
-    # 再 add 是合法的（这是 rebuild 的常规形态）。判据看的是"位号当前是否真的
-    # 还会存在"，而不是"IR 里有没有"——IR 反映的是写入前的状态。
+    # 同一批操作里先前已有 clear_region 清空的分区内的同名器件会被删除；
+    # 若在同板其它页/区仍有同名器件，则按多单元/多 Bank 芯片一致性判据检查：
+    # 同 Device/Manufacturer Part、不同 part_id 且引脚互斥 → 合法跨页多单元放置，自动继承 Unique ID。
     cleared_before = bool(raw.get("_region_cleared_before"))
-    if ir.part_by_ref(ref) and not cleared_before:
-        return [], "", f"operations[{idx}] 位号已存在：{ref}"
+    cleared_set = set(raw.get("_cleared_regions") or ())
+    deleted_ids = set(plan.expected_component_deletes) | {
+        str(pid) for pid in (raw.get("_replaced_part_ids") or ()) if pid
+    }
+    from .chipcheck import is_compatible_multi_unit, same_board_parts_by_ref, shared_unique_id_for_ref
+    same_board_hits = [
+        p for p in same_board_parts_by_ref(ir, ref, target_page=region.page)
+        if p.primitive_id not in deleted_ids
+        and not (p.page == region.page and (
+            (cleared_before and region.contains(p.x, p.y))
+            or (p.region_id in cleared_set)
+        ))
+    ]
+    shared_uid = str(raw.get("unique_id") or "").strip()
+    if same_board_hits:
+        ok_mu, mu_reason = is_compatible_multi_unit(same_board_hits, template)
+        if not ok_mu:
+            return [], "", f"operations[{idx}] 位号已存在：{ref}（{mu_reason}）"
+        inherited_uid = shared_unique_id_for_ref(ir, ref, target_page=region.page)
+        if inherited_uid and not shared_uid:
+            shared_uid = inherited_uid
 
     # 所有引脚必须落在目标分区内
     for pin in template.pins:
@@ -823,7 +864,6 @@ def _plan_add_component(
     new_comp_id = new_id(
         f"{region.page}:{ref}:{template.part_id}:component:{ticket}:{idx}"
     )
-    shared_uid = str(raw.get("unique_id") or "").strip()
     if any(ident == new_comp_id for _typ, ident in ctx.state) and not cleared_before:
         # id 由 page:ref 推导（刻意的：同 seed 同 id，便于重放）。
         # 但若这批里先 clear_region 删掉了同名器件，那个 id 的文件记录已被
@@ -841,6 +881,7 @@ def _plan_add_component(
     recs = [record_line("COMPONENT", ticket, new_comp_id, comp_payload)]
 
     has_value_attr = False
+    has_uid_attr = False
     value_from_name = False     # Name 是 ={Value} 这类模板，Value 才是真值来源
     for (typ, ident), payload in src_ctx.state.items():
         if not isinstance(payload, dict) or payload.get("parentId") != template.primitive_id:
@@ -857,6 +898,7 @@ def _plan_add_component(
             child["value"] = ref
         elif key == "Unique ID":
             child["value"] = shared_uid or new_comp_id[:8]
+            has_uid_attr = True
         elif key == "Value":
             child["value"] = value
             has_value_attr = True
@@ -870,6 +912,19 @@ def _plan_add_component(
             f"{region.page}:{ref}:{template.part_id}:{typ}:{ident}"
         )
         recs.append(record_line(typ, ticket, new_child_id, child))
+    if shared_uid and not has_uid_attr:
+        recs.append(record_line(
+            "ATTR", ticket,
+            new_id(f"{region.page}:{ref}:{template.part_id}:ATTR:UniqueID"),
+            {
+                "x": None, "y": None, "rotation": None,
+                "color": None, "fontFamily": None, "fontSize": None,
+                "fontWeight": None, "italic": None, "underline": None, "align": None,
+                "value": shared_uid, "keyVisible": False, "valueVisible": False,
+                "key": "Unique ID", "fillColor": None, "parentId": new_comp_id,
+                "zIndex": None, "yAxisDirection": "up",
+            },
+        ))
     if value not in (None, "") and not has_value_attr and value_from_name:
         # 模板本身没有 Value 属性记录、但 Name 是 ={Value}（按参数取值的电阻电容）：
         # 补一条 Value，否则 add_component 给的 value 会被静默丢弃。
@@ -916,7 +971,7 @@ def _plan_move_component(
     region_ref: str,
     ticket: int,
     idx: int,
-) -> tuple[list[str], str, str | None]:
+) -> tuple[list[str], str, str, str | None]:
     """把已存在的器件搬到新位姿（追加 COMPONENT 覆盖，同 id 更大 ticket）。
 
     两件事一起做，缺一不可：
@@ -932,18 +987,37 @@ def _plan_move_component(
     否则器件动了、文字留在原地。
     """
     ref = str(raw.get("ref") or "").strip()
-    part = ir.part_by_ref(ref)
+    want_id = str(raw.get("id") or raw.get("primitive_id") or "").strip()
+    want_part = str(raw.get("part_id") or raw.get("template_part_id") or raw.get("unit") or "").strip()
+    part = None
+    if want_id:
+        part = next((p for p in ir.real_parts if p.primitive_id == want_id), None)
+    if part is None:
+        page_hits = [p for p in ir.real_parts if p.ref == ref and p.page == ctx.page.key]
+        if want_part and page_hits:
+            part = next((p for p in page_hits if p.part_id == want_part), None)
+            if part is None:
+                suf = want_part.lstrip(".")
+                part = next(
+                    (p for p in page_hits
+                     if p.part_id.endswith("." + suf) or p.part_id.split(".")[-1] == suf),
+                    None,
+                )
+        if part is None and page_hits:
+            part = page_hits[0]
+    if part is None:
+        part = ir.part_by_ref(ref)
     if part is None or not part.is_real:
-        return [], "", f"operations[{idx}] 找不到已放置器件 {ref!r}"
+        return [], "", "", f"operations[{idx}] 找不到已放置器件 {ref!r}"
     if part.page != ctx.page.key:
-        return [], "", (
+        return [], "", "", (
             f"operations[{idx}] {ref} 在 {part.page}，不在目标图页 {ctx.page.key}"
         )
     try:
         x = float(raw.get("x"))
         y = float(raw.get("y"))
     except (TypeError, ValueError):
-        return [], "", f"operations[{idx}] move_component 需要数值 x/y"
+        return [], "", "", f"operations[{idx}] move_component 需要数值 x/y"
     rotation = float(raw.get("rotation", part.rotation) or 0)
     mirror = bool(raw.get("mirror", part.mirror))
 
@@ -952,9 +1026,9 @@ def _plan_move_component(
         region = next((r for r in ir.regions
                        if r.page == ctx.page.key and _region_matches(r, region_ref)), None)
         if region is None:
-            return [], "", f"operations[{idx}] 找不到分区：{region_ref!r}"
+            return [], "", "", f"operations[{idx}] 找不到分区：{region_ref!r}"
         if not region.contains(x, y):
-            return [], "", (
+            return [], "", "", (
                 f"operations[{idx}] {ref} 新锚点 ({x:g},{y:g}) 在分区外"
                 f"（不在 {region.label or region.id} 内）"
             )
@@ -963,14 +1037,14 @@ def _plan_move_component(
             rx, ry = transform_point(dx, dy, 0, 0, rotation, mirror)
             px, py = x + rx, y + ry
             if not region.contains(px, py):
-                return [], "", (
+                return [], "", "", (
                     f"operations[{idx}] 移动后 {ref}.{pin.number} 落在分区外："
                     f"({px:g},{py:g}) 不在 {region.label or region.id}"
                 )
 
     component = ctx.state.get(("COMPONENT", part.primitive_id))
     if not isinstance(component, dict):
-        return [], "", f"operations[{idx}] 找不到 {ref} 的 COMPONENT 记录"
+        return [], "", "", f"operations[{idx}] 找不到 {ref} 的 COMPONENT 记录"
 
     comp_payload = dict(component)
     comp_payload["x"] = x
@@ -1014,7 +1088,7 @@ def _plan_move_component(
             elif typ == "ATTR" and payload.get("parentId") == wire.id:
                 ticket += 1
                 recs.append(delete_line(typ, ticket, ident))
-    return recs, ref, None
+    return recs, ref, part.primitive_id, None
 
 
 def _plan_rotate_component(
@@ -1337,17 +1411,24 @@ def _plan_add_flag(
     idx: int,
     plan: EditPlan,
 ) -> tuple[list[str], str, float, float, str | None]:
-    """克隆一个电源旗标（3V3 / GND 等），放到目标分区。"""
+    """克隆一个电源旗标（3V3 / GND / +12V / +24V 等），放到目标分区。
+
+    若工程里暂无同名旗标，但目标网属于标准电源轨或地轨（``is_synthesizable_flag_net``），
+    则自动克隆同极性电源/地旗标符号（如复用 ``Power-5V`` 克隆 ``+12V``/``+24V``），
+    并显式写入 ``Name`` 与 ``Global Net Name`` 实例属性——与嘉立创 EDA 手工修改电源符号一致。
+    """
+    from .patterns import is_gnd as _is_gnd_net, is_synthesizable_flag_net
+
     template_name = str(raw.get("template") or raw.get("net") or "").strip()
     if not template_name:
         return [], "", 0.0, 0.0, f"operations[{idx}] add_flag 需要 template 或 net"
     flags = [f for f in ir.flags if f.value == template_name]
+    synthesized = False
+    if not flags and is_synthesizable_flag_net(template_name):
+        want_gnd = _is_gnd_net(template_name)
+        flags = [f for f in ir.flags if _is_gnd_net(f.value) == want_gnd]
+        synthesized = bool(flags)
     if not flags:
-        # ⚠ 不要"退用任意旗标当符号"。电源符号（Ground-GND / Power-5V）的网名
-        # 固定在**器件文档**的 `Global Net Name` 里，实例改 Name 盖不掉 ——
-        # 实测拿 GND 符号克隆一个 VREF 旗标，写回去仍被读成 GND，
-        # 随后报「新增电源旗标未出现」。
-        # 正确的替代：给这条网换个不像电源的名字，让布线器改用网名标签。
         return [], "", 0.0, 0.0, (
             f"operations[{idx}] 工程里没有 {template_name!r} 的电源旗标符号。"
             "电源符号的网名固定在器件文档里、无法复用；"
@@ -1356,12 +1437,16 @@ def _plan_add_flag(
         )
     net_hint = str(raw.get("net") or template_name).strip()
     std_base = _flag_std_base(net_hint)
+    target_board = region.page.split("/", 1)[0]
 
-    def _tmpl_rank(f) -> tuple[int, int]:
+    def _tmpl_rank(f) -> tuple[int, int, int, int]:
         base = _flag_base_angle(f)
         non_std = 0 if (base is None or abs((base - std_base) % 360.0) < 1e-6) else 1
-        other_page = 0 if f.page == region.page else 1
-        return (non_std, other_page)
+        same_page = 0 if f.page == region.page else 1
+        same_board = 0 if f.page.split("/", 1)[0] == target_board else 1
+        # 合成电源旗标时优先选标准 +5V/+3V3/GND 符号
+        pref_val = 0 if str(f.value or "").upper() in ("+5V", "+3V3", "GND") else 1
+        return (non_std, same_page, same_board, pref_val)
 
     template = min(flags, key=_tmpl_rank)
     try:
@@ -1410,6 +1495,8 @@ def _plan_add_flag(
 
     eff_base = base_angle if base_angle is not None else std_base
     target_dir = (eff_base + actual_rot) % 360.0
+    wrote_global_net = False
+    name_attr_xy: tuple[float, float] | None = None
     for (typ, ident), payload in src_ctx.state.items():
         if not isinstance(payload, dict) or payload.get("parentId") != template.primitive_id:
             continue
@@ -1429,9 +1516,30 @@ def _plan_add_flag(
                 child["rotation"] = int(round((float(child["rotation"]) + delta) % 180.0)) % 180
         if key in ("Name", "Global Net Name"):
             child["value"] = net
+            if key == "Name" and child.get("x") is not None and child.get("y") is not None:
+                name_attr_xy = (float(child["x"]), float(child["y"]))
+            if key == "Global Net Name":
+                wrote_global_net = True
         elif key == "Unique ID":
             child["value"] = new_comp_id[:8]
         recs.append(record_line(typ, ticket, new_id(f"{new_comp_id}:{typ}:{ident}"), child))
+    # 若原模板实例未携带 Global Net Name 属性（部分工程模板仅挂在 DEVICE 属性上），
+    # 合成新电压轨旗标时必须显式补一条 Global Net Name 实例 ATTR，确保 EDA 与 IR 都识别为新网名。
+    if (synthesized or net != template.value) and not wrote_global_net:
+        gx, gy = name_attr_xy if name_attr_xy is not None else (x, y)
+        recs.append(record_line(
+            "ATTR",
+            ticket,
+            new_id(f"{new_comp_id}:ATTR:global_net"),
+            {
+                "x": gx, "y": gy, "rotation": 0,
+                "color": None, "fontFamily": None, "fontSize": None,
+                "fontWeight": None, "italic": None, "underline": None, "align": "CENTER_BOTTOM",
+                "value": net, "keyVisible": False, "valueVisible": False,
+                "key": "Global Net Name", "fillColor": None, "parentId": new_comp_id,
+                "zIndex": zbase + 1, "yAxisDirection": "up",
+            },
+        ))
     return recs, net, x, y, None
 
 
@@ -1636,26 +1744,39 @@ def apply_edits(project: Project, plan: EditPlan, cards_dir: str, bom_mode: str 
         after_nl = solve(after_ir)
         after_issues, _ir2, _nl2 = check_project(after_project, cards_dir, bom_mode)
 
-        # 1) 新增器件必须存在
+        # 1) 新增器件（含跨页多单元的精确 part_id）必须出现在目标图页
         for ref in plan.expected_refs:
-            if after_ir.part_by_ref(ref) is None:
-                raise RuntimeError(f"新增器件未出现：{ref}")
+            expected_pids = plan.expected_ref_parts.get(ref) or set()
+            page_matches = [
+                p for p in after_ir.real_parts
+                if p.ref == ref and p.page == plan.page
+            ]
+            if not page_matches:
+                raise RuntimeError(f"新增器件未出现在 {plan.page}：{ref}")
+            for pid in expected_pids:
+                if pid and not any(p.part_id == pid for p in page_matches):
+                    raise RuntimeError(f"新增多单元器件未出现：{ref}（{pid}）")
         # 2) 新增分区必须存在
         for rid in plan.expected_region_ids:
             if not any(r.id == rid for r in after_ir.regions):
                 raise RuntimeError(f"新增分区未出现：{rid}")
-        # 3) 新增器件必须落在指定分区
+        # 3) 新增器件必须落在目标图页的指定分区（跨页多单元只校验目标页上的新增单元）
         for ref, rid in plan.expected_ref_regions.items():
-            part = after_ir.part_by_ref(ref)
-            if part is None:
-                raise RuntimeError(f"新增器件未出现：{ref}")
-            if part.region_id == rid:
-                continue
+            expected_pids = plan.expected_ref_parts.get(ref) or set()
             target = next((r for r in after_ir.regions if r.id == rid), None)
-            # 允许器件落在目标分区内部的子功能分区里
-            if target is not None and target.contains(part.x, part.y):
-                continue
-            raise RuntimeError(f"{ref} 未归入目标分区 {rid}")
+            cands = [
+                p for p in after_ir.real_parts
+                if p.ref == ref and p.page == plan.page
+                and (not expected_pids or p.part_id in expected_pids)
+            ]
+            if not cands:
+                raise RuntimeError(f"新增器件未出现：{ref}")
+            for part in cands:
+                if part.region_id == rid:
+                    continue
+                if target is not None and target.contains(part.x, part.y):
+                    continue
+                raise RuntimeError(f"{ref}（{part.part_id}）未归入目标分区 {rid}")
         # 4) 新增电源旗标必须存在
         for flag in plan.expected_flags:
             if not any(
@@ -1664,19 +1785,43 @@ def apply_edits(project: Project, plan: EditPlan, cards_dir: str, bom_mode: str 
                 for f in after_ir.flags
             ):
                 raise RuntimeError(f"新增电源旗标未出现：{flag['net']} @ ({flag['x']},{flag['y']})")
-        # 5) 被移动器件必须真的到了新位姿
-        for ref, want in plan.expected_moves.items():
-            part = after_ir.part_by_ref(ref)
+        # 5) 被移动器件必须真的到了新位姿（按 primitive_id / (page, ref, part_id) 精准定位）
+        for mkey, want in plan.expected_moves.items():
+            m_ref = str(want.get("ref") or mkey)
+            m_id = str(want.get("id") or "")
+            m_pid = str(want.get("part_id") or "")
+            m_page = str(want.get("page") or plan.page)
+            part = None
+            if m_id:
+                part = next((p for p in after_ir.real_parts if p.primitive_id == m_id), None)
             if part is None:
-                raise RuntimeError(f"移动后器件消失：{ref}")
+                cands = [p for p in after_ir.real_parts if p.ref == m_ref and p.page == m_page]
+                if m_pid and cands:
+                    part = next((p for p in cands if p.part_id == m_pid), None)
+                if part is None and cands:
+                    part = cands[0]
+            if part is None:
+                part = after_ir.part_by_ref(m_ref)
+            if part is None:
+                raise RuntimeError(f"移动后器件消失：{m_ref}")
             if (abs(part.x - want["x"]) > 0.01 or abs(part.y - want["y"]) > 0.01
                     or abs((part.rotation or 0) - want["rotation"]) > 0.01
                     or bool(part.mirror) != bool(want["mirror"])):
                 raise RuntimeError(
-                    f"{ref} 未移动到目标位姿：实际 ({part.x:g},{part.y:g}) "
+                    f"{m_ref} 未移动到目标位姿：实际 ({part.x:g},{part.y:g}) "
                     f"rot={part.rotation:g}，期望 ({want['x']:g},{want['y']:g}) "
                     f"rot={want['rotation']:g}"
                 )
+        # 5c) 跨页/同页多单元芯片一致性校验：确认同位号多单元仍属同一物理芯片且引脚无冲突
+        from .chipcheck import check_chip_identity
+        touched_refs = set(plan.expected_refs) | {
+            str(w.get("ref") or k) for k, w in plan.expected_moves.items()
+        }
+        page_board = next((p.board for p in after_project.pages if p.key == plan.page), "")
+        for tref in sorted(touched_refs):
+            id_probs = check_chip_identity(after_project, board=(page_board or None), ref=tref)
+            if id_probs:
+                raise RuntimeError(f"多单元芯片一致性校验失败：{'；'.join(id_probs)}")
         # 5b) 原地旋转的器件（旗标）必须到了目标角度
         for cid, want_rot in plan.expected_rotations.items():
             part = next((p for p in after_ir.parts if p.primitive_id == cid), None)

@@ -219,6 +219,12 @@ def _check_reset_boot(ctx: _Ctx) -> list[Issue]:
             key = (net, role)
             if key in seen:
                 continue
+            if role == "BOOT":
+                # 开关电源（SMPS）的自举电容脚 BOOT/BST 接自举电容而非上下拉电阻，豁免 MCU BOOT0 检查
+                from ..symredraw import detect_symbol_profile
+                if detect_symbol_profile([(str(p.number), str(p.name or "")) for p in part.pins]) == "smps":
+                    if any(ctx.kind_of(p) == "capacitor" for p in ctx.parts_on(net)):
+                        continue
             resistors = ctx.resistors_bridging(net)
             if resistors:
                 continue

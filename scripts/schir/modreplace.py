@@ -351,8 +351,12 @@ def replace_module(project: Project, spec: dict, cards_dir: str,
         #    plan_edits 会判定导线点在分区外。取旧器件所在分区。
         old_region_ref = res.region
         old_refs_set = set(old_part.refs)
-        old_parts = [p for p in ir.parts
-                     if p.page == page and p.is_real and p.ref in old_refs_set]
+        old_part_ids = {str(pid) for pid in (spec.get("old_part_ids") or ()) if pid}
+        old_parts = [
+            p for p in ir.parts
+            if p.page == page and p.is_real and p.ref in old_refs_set
+            and (not old_part_ids or p.primitive_id in old_part_ids)
+        ]
         old_regions = {p.region_id for p in old_parts}
         old_region = next((r for r in ir.regions
                            if r.page == page and r.id in old_regions), None)
@@ -411,11 +415,14 @@ def replace_module(project: Project, spec: dict, cards_dir: str,
         if dead_flags:
             res.warnings.append(f"清理 {len(dead_flags)} 个悬空旗标")
 
-        # 4) 设计 plan 的 ops：同批里先删旧件 → 允许同位号重建
+        # 4) 设计 plan 的 ops：同批/跨页里先删旧件 → 允许同位号重建（同时保留未删跨页单元检查）
         ops = [dict(o) for o in (dplan.edit_spec.get("operations") or [])]
+        replaced_ids = [p.primitive_id for p in old_parts if p.primitive_id]
         for o in ops:
             if o.get("op") == "add_component":
                 o["_region_cleared_before"] = True
+                if replaced_ids:
+                    o["_replaced_part_ids"] = list(replaced_ids)
 
         # 5) 单引脚端口网的 stub/旗标：build_design_plan 已在 ops 里生成（含 design 路线）
         for o in ops:

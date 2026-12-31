@@ -16,7 +16,27 @@
 
 from .logdoc import DocBlock, Record, iter_records, load_records, reduce_records, split_documents
 from .project import PageRef, Project, UniversalSettings
-from .ir import Part, Pin, Region, SchematicIR, Wire, build_ir, region_size_for_pins, transform_point
+from .symredraw import (
+    SymbolRedrawPlan,
+    SymbolRedrawResult,
+    apply_symbol_redraw,
+    plan_symbol_redraw,
+)
+from .ir import (
+    PAGE_SIZES,
+    PAGE_SIZE_ORDER,
+    Part,
+    Pin,
+    Region,
+    SchematicIR,
+    Wire,
+    build_ir,
+    normalize_page_size,
+    page_canvas_for_size,
+    recommend_page_size,
+    region_size_for_pins,
+    transform_point,
+)
 from .conn import Netlist, compare, compare_partitions, solve
 from .funcpart import plan_primary_partitions, plan_primary_partitions_from_data
 
@@ -35,6 +55,11 @@ __all__ = [
     "SchematicIR",
     "Wire",
     "Region",
+    "PAGE_SIZES",
+    "PAGE_SIZE_ORDER",
+    "normalize_page_size",
+    "page_canvas_for_size",
+    "recommend_page_size",
     "region_size_for_pins",
     "build_ir",
     "transform_point",

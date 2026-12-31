@@ -137,8 +137,74 @@ class Wire:
 REGION_TIERS: tuple[tuple[str, int, float, float], ...] = (
     ("S", 20, 240.0, 180.0),
     ("M", 50, 360.0, 270.0),
-    ("L", 10**9, 480.0, 360.0),
+    ("L", 120, 480.0, 360.0),
+    ("XL", 10**9, 760.0, 560.0),
 )
+
+#: 标准 ISO 图纸尺寸（坐标单位：1 单位 = 10 mil = 0.254 mm，实测对齐立创 EDA 专业版）。
+PAGE_SIZES: dict[str, dict[str, Any]] = {
+    "A4": {"width": 1170.0, "height": 825.0, "x_regions": 6, "y_regions": 4, "blade": 10.0},
+    "A3": {"width": 1655.0, "height": 1170.0, "x_regions": 8, "y_regions": 6, "blade": 10.0},
+    "A2": {"width": 2340.0, "height": 1655.0, "x_regions": 12, "y_regions": 8, "blade": 10.0},
+    "A1": {"width": 3310.0, "height": 2340.0, "x_regions": 16, "y_regions": 12, "blade": 10.0},
+}
+PAGE_SIZE_ORDER: tuple[str, ...] = ("A4", "A3", "A2", "A1")
+TITLE_BLOCK_HEIGHT = 190.0
+
+
+def normalize_page_size(size: str | None) -> str:
+    """把图纸规格归一为 A4 / A3 / A2 / A1；非法值抛出 ValueError。"""
+    key = str(size or "").strip().upper()
+    if key in PAGE_SIZES:
+        return key
+    raise ValueError(f"不支持的图纸尺寸：{size!r}；可选：{'、'.join(PAGE_SIZE_ORDER)}")
+
+
+def page_canvas_for_size(
+    size: str = "A4",
+    *,
+    margin: float = 5.0,
+    title_block_height: float = TITLE_BLOCK_HEIGHT,
+) -> tuple[float, float, float, float]:
+    """返回指定图纸规格的安全全宽有效画布 (x1, y1, x2, y2)（避开边框与右下角标题栏）。"""
+    spec = PAGE_SIZES[normalize_page_size(size)]
+    blade = float(spec["blade"])
+    x1 = blade + margin
+    y1 = max(blade + margin, title_block_height + margin)
+    x2 = float(spec["width"]) - blade - margin
+    y2 = float(spec["height"]) - blade - margin
+    return (x1, y1, x2, y2)
+
+
+def recommend_page_size(
+    total_pins: int = 0,
+    partition_count: int = 1,
+    *,
+    max_part_pins: int = 0,
+    min_width: float = 0.0,
+    min_height: float = 0.0,
+) -> str:
+    """按电路规模与所需宽高自动推荐最小够用的标准图纸尺寸（A4 / A3 / A2 / A1）。"""
+    # 规模档位上限（保守留余量，避免中小型电路被不必要放大，超大电路自动升 A3/A2/A1）
+    limits: dict[str, tuple[int, int, int]] = {
+        "A4": (140, 5, 80),
+        "A3": (320, 10, 160),
+        "A2": (650, 18, 320),
+        "A1": (10**9, 10**9, 10**9),
+    }
+    for name in PAGE_SIZE_ORDER:
+        x1, y1, x2, y2 = page_canvas_for_size(name)
+        cw, ch = x2 - x1, y2 - y1
+        max_pins, max_parts, max_single = limits[name]
+        if (
+            cw >= min_width
+            and ch >= min_height
+            and total_pins <= max_pins
+            and partition_count <= max_parts
+            and max_part_pins <= max_single
+        ):
+            return name
+    return "A1"
 
 
 def region_size_for_pins(pin_count: int) -> tuple[str, float, float]:
@@ -146,7 +212,8 @@ def region_size_for_pins(pin_count: int) -> tuple[str, float, float]:
 
     S：≤20 脚，240×180
     M：21–50 脚，360×270
-    L：>50 脚，480×360
+    L：51–120 脚，480×360
+    XL：>120 脚，760×560（超大芯片/高密模块，建议配 A3 及以上图纸）
 
     这是新建设计用的默认档位，不强行改动已有分区。
     """
@@ -157,7 +224,7 @@ def region_size_for_pins(pin_count: int) -> tuple[str, float, float]:
     for name, limit, width, height in REGION_TIERS:
         if pins <= limit:
             return name, width, height
-    return "L", 480.0, 360.0
+    return "XL", 760.0, 560.0
 
 
 @dataclass(slots=True)
@@ -236,6 +303,80 @@ class SchematicIR:
             if p.ref == ref:
                 return p
         return None
+
+    def page_frame_info(self, page: str) -> dict[str, Any]:
+        """读取指定图页的图框规格与外框宽高（未检测到图框时回退到 A4）。"""
+        for p in self.parts:
+            if p.page != page or p.kind != "sheet":
+                continue
+            props = p.properties or {}
+            if not ({"Page Size", "Size", "Width", "Height"} & set(props)):
+                continue
+            raw_size = str(props.get("Size") or props.get("Page Size") or "").strip().upper()
+            size_name = raw_size if raw_size in PAGE_SIZES else ""
+            w_val = None
+            h_val = None
+            try:
+                if props.get("Width") not in (None, ""):
+                    w_val = float(props["Width"])
+                if props.get("Height") not in (None, ""):
+                    h_val = float(props["Height"])
+            except (TypeError, ValueError):
+                w_val = h_val = None
+            try:
+                blade = float(props.get("Blade Width") or 10.0)
+            except (TypeError, ValueError):
+                blade = 10.0
+            if w_val and h_val and w_val > 200 and h_val > 200:
+                if not size_name:
+                    for cand, spec in PAGE_SIZES.items():
+                        if abs(spec["width"] - w_val) <= 20 and abs(spec["height"] - h_val) <= 20:
+                            size_name = cand
+                            break
+                return {
+                    "size": size_name or "Custom",
+                    "width": w_val,
+                    "height": h_val,
+                    "blade": blade,
+                    "has_title_block": str(props.get("Title Block") or "1") != "0",
+                    "dynamic": props.get("Width") not in (None, "") and props.get("Height") not in (None, ""),
+                }
+            if size_name:
+                spec = PAGE_SIZES[size_name]
+                return {
+                    "size": size_name,
+                    "width": float(spec["width"]),
+                    "height": float(spec["height"]),
+                    "blade": blade,
+                    "has_title_block": str(props.get("Title Block") or "1") != "0",
+                    "dynamic": False,
+                }
+        spec = PAGE_SIZES["A4"]
+        return {
+            "size": "A4",
+            "width": float(spec["width"]),
+            "height": float(spec["height"]),
+            "blade": float(spec["blade"]),
+            "has_title_block": True,
+            "dynamic": False,
+        }
+
+    def page_bounds(
+        self,
+        page: str,
+        *,
+        margin: float = 0.0,
+        title_block_height: float = TITLE_BLOCK_HEIGHT,
+    ) -> tuple[float, float, float, float]:
+        """返回指定图页的安全可用画布范围 (x1, y1, x2, y2)。"""
+        info = self.page_frame_info(page)
+        blade = float(info["blade"])
+        th = title_block_height if info.get("has_title_block", True) else blade
+        x1 = blade + margin
+        y1 = max(blade + margin, th + margin)
+        x2 = float(info["width"]) - blade - margin
+        y2 = float(info["height"]) - blade - margin
+        return (x1, y1, x2, y2)
 
 
 # ---------------------------------------------------------------------------

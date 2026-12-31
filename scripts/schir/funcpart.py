@@ -1435,7 +1435,51 @@ def layout_primary_bboxes(
         out[p1["id"]] = [round(mid + gap, 1), round(y1, 1), round(x2, 1), round(y2, 1)]
         return out
 
-    # ≥4 个区：判断是否需要上大下小网格（例如 P2 中有高排针接口区 + 主核心区都需较大高度，
+    # ≥6 个区（常见于 A3/A2 大纸张多模块整页）：采用 2~3 行均衡网格，
+    # 顶行放大核心 + 高接口，中下排按权重分列均分，避免右列堆成细长柱子。
+    if len(ranked) >= 6:
+        top_row = ranked[:2]
+        rem = ranked[2:]
+        n_lower_rows = 1 if len(rem) <= 4 else (2 if len(rem) <= 8 else 3)
+        lower_rows: list[list[dict[str, Any]]] = []
+        per_row = (len(rem) + n_lower_rows - 1) // n_lower_rows
+        for i in range(0, len(rem), per_row):
+            lower_rows.append(rem[i:i + per_row])
+        all_rows = [top_row] + lower_rows
+        row_weights = [
+            max(max(_stats(p)[2] for p in row), 180.0 if ridx == 0 else 140.0)
+            for ridx, row in enumerate(all_rows)
+        ]
+        if len(all_rows) >= 2:
+            row_weights[0] = max(row_weights[0], sum(row_weights[1:]) * 0.72)
+        avail_h = H - gap * (len(all_rows) - 1)
+        total_rw = sum(row_weights) or 1.0
+        cur_top = y2
+        for ridx, (row, rwt) in enumerate(zip(all_rows, row_weights)):
+            if ridx == len(all_rows) - 1:
+                ry1 = y1
+            else:
+                rh = max(150.0, round((avail_h * rwt / total_rw) * 2.0) / 2.0)
+                rem_min_h = 150.0 * (len(all_rows) - 1 - ridx) + gap * (len(all_rows) - 1 - ridx)
+                ry1 = max(y1 + rem_min_h, cur_top - rh)
+            avail_w = W - gap * (len(row) - 1)
+            c_weights = [max(_stats(p)[1] + 8, _stats(p)[0] * 3) for p in row]
+            total_cw = sum(c_weights) or 1
+            cur_x = x1
+            min_cw = min(220.0, avail_w / max(len(row), 1))
+            for cidx, (cp, cwt) in enumerate(zip(row, c_weights)):
+                if cidx == len(row) - 1:
+                    cx2 = x2
+                else:
+                    rem_min_w = min_cw * (len(row) - 1 - cidx) + gap * (len(row) - 1 - cidx)
+                    cw = max(min_cw, round((avail_w * cwt / total_cw) * 2.0) / 2.0)
+                    cx2 = min(x2 - rem_min_w, cur_x + cw)
+                out[cp["id"]] = [round(cur_x, 1), round(ry1, 1), round(cx2, 1), round(cur_top, 1)]
+                cur_x = cx2 + gap
+            cur_top = ry1 - gap
+        return out
+
+    # 3~5 个区：判断是否需要上大下小网格（例如 P2 中有高排针接口区 + 主核心区都需较大高度，
     # 下排横向排开电源转换、晶振时钟、复位按键等中小型辅助区）
     main_p = ranked[0]
     rest = ranked[1:]
