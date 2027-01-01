@@ -129,73 +129,47 @@ python scripts/schcheck.py examples/SchemJenny_Showcase/schemjenny_showcase.eprj
 
 ## 快速开始
 
-```bash
-# 基础体检（只读）
-python scripts/schcheck.py <工程.eprj3>
+90% 的日常任务只需使用 **3 个核心主入口**（均默认只读或 dry-run，写入必须显式 `--apply --yes` 并自动写后复验）：
 
-# 输出 JSON + Markdown 报告
+| 场景 | 唯一主入口 | 说明 |
+|---|---|---|
+| **体检 / 找错 / 看分区 / AI 审查 / 补卡** | `scripts/schcheck.py` | 只读；输出 L0/L1/L2 报告、分区清单与受控审查包 |
+| **画新电路 / 重建一级分区（推荐）** | `scripts/schdesign.py` | **只需写器件 + 网表**；自动推导模板（含 Buck/Boost/Buck-Boost/LDO 电源与运放级联）、自动拆多单元、混合布线并输出质量评级 |
+| **已有原理图局部小改** | `scripts/schpatch.py` | 改值 / 改属性 / 改网名 / 局部增删 / 断脚改接，尽量不动原布局，带差量校验 |
+
+```bash
+# 1. 体检（可直接用仓库内置的 23 页实测工程体验）
+python scripts/schcheck.py examples/SchemJenny_Showcase/schemjenny_showcase.eprj3 --board Board2
 python scripts/schcheck.py <工程.eprj3> --json report.json --md report.md
 
-# 只跑 L0 结构层
-python scripts/schcheck.py <工程.eprj3> --l0-only
-
-# 只列出功能分区（RECT 方框）及分区内器件
-python scripts/schcheck.py <工程.eprj3> --regions
-
-# 交 SMT 前：把标注值与料号不符升为警告
-python scripts/schcheck.py <工程.eprj3> --bom-mode smt
-
-# 生成修正计划（默认 dry-run，不改文件）
-python scripts/schfix.py <工程.eprj3>
-
-# 执行修正（必须显式确认）
-python scripts/schfix.py <工程.eprj3> --apply --yes
-
-# 只执行某一项
-python scripts/schfix.py <工程.eprj3> --apply --yes --only fix-01
-
-# 区域化编辑/设计（默认 dry-run）
-python scripts/schemedit.py <工程.eprj3> --spec edit.json
-
-# 执行编辑
-python scripts/schemedit.py <工程.eprj3> --spec edit.json --apply --yes
-
-# 已有原理图按需修改：改值/改属性/改网名/增删元件/断脚改接 + 差量校验
-python scripts/schpatch.py <工程.eprj3> --spec patch.json
-python scripts/schpatch.py <工程.eprj3> --spec patch.json --apply --yes
-
-# 现有页放不下：新建图页并画第一个分区框
-# 12 脚 → S；21–50 脚 → M；>50 脚 → L
-python scripts/schpage.py <工程.eprj3> \
-  --title P2 --region "New block" --pins 12 --apply --yes
-
-# 网表驱动设计：AI 只写器件 + 网络，脚本负责摆放/连线
+# 2. 纯网表画新电路 / 重建分区（先 dry-run 看质量评级，再落盘）
 python scripts/schdesign.py <工程.eprj3> --spec design.json
-python scripts/schdesign.py <工程.eprj3> --spec design.json --layout-only --apply --yes
 python scripts/schdesign.py <工程.eprj3> --spec design.json --apply --yes
 
-# 通用模块替换：接口保持型，给新网表在模块区域内复用布局/布线重建
-python scripts/schreplace.py <工程.eprj3> --spec replace.json
-python scripts/schreplace.py <工程.eprj3> --spec replace.json --apply --yes
-
-# 分区重建：自动找更宽松位置，本页放不下自动新建图页
-python scripts/schrebuild.py <工程.eprj3> --page Schematic1/P1 --region "<分区标签>"
-python scripts/schrebuild.py <工程.eprj3> --page Schematic1/P1 --region "<分区标签>" --apply --yes
-
-# 跨工程“抄电路”：把参考工程的图页整页导入，位号避让/去短接符/改网名/删旧件
-python scripts/schcopy.py <工程.eprj3> --spec copy.json
-python scripts/schcopy.py <工程.eprj3> --spec copy.json --apply --yes
-
-# 分区规范校验：一级分区框 / design.json 的二级分组（只读）
-python scripts/schpartition.py <工程.eprj3>
-python scripts/schpartition.py <工程.eprj3> --spec design.json
+# 3. 已有原理图局部小改（带差量校验）
+python scripts/schpatch.py <工程.eprj3> --spec patch.json
+python scripts/schpatch.py <工程.eprj3> --spec patch.json --apply --yes
 ```
 
-在 Agent 中调用时，建议给脚本绝对路径，例如：
+常用专项入口（按需使用）：
 
 ```bash
-python "<agent-skills-dir>/schemjenny/scripts/schcheck.py" "D:/board/board.eprj3"
+# 电源芯片符号引脚功能重绘（SMPS / LDO 左入右出，100% 不改封装映射）
+python scripts/schsym.py <工程.eprj3> --page 电源测试/TPS63020 --ref U401 --apply --yes
+
+# 新建图页并画分区框（支持 --size A4|A3|A2|A1|auto）
+python scripts/schpage.py <工程.eprj3> --title P2 --region "New block" --pins 12 --apply --yes
+
+# 跨工程“抄电路”：整页导入并自动位号避让、改网名、复验
+python scripts/schcopy.py <工程.eprj3> --spec copy.json --apply --yes
 ```
+
+> 其余低频专项命令（`schfix.py` / `schreplace.py` / `schrebuild.py` / `schpart.py` / `schpartition.py` / `schemedit.py` 等）统一收拢在 [`references/cli-reference.md`](references/cli-reference.md)。  
+> 在 Agent 中调用时，建议给脚本绝对路径，例如：
+>
+> ```bash
+> python "<agent-skills-dir>/schemjenny/scripts/schcheck.py" "D:/board/board.eprj3"
+> ```
 
 ## 功能分区
 
@@ -400,6 +374,7 @@ scripts/
   schir/                     解析、IR、网表、语义、规则、知识卡、修正、编辑、设计、搬运
     cards/                   内置器件知识卡
 references/
+  cli-reference.md           低频与专项 CLI 完整命令速查
   device-cards.md            知识卡规范
   ai-review.md               审查包与锚点校验格式
   fix-workflow.md            受控修正、写入语义与回滚
@@ -414,6 +389,8 @@ references/
   copy-workflow.md           跨工程“抄电路” spec、导入规则与复验
 assets/
   cases/                     README 测试案例截图（原理图重建 / 跨工程抄电路）
+examples/
+  SchemJenny_Showcase/       23 页 354 器件官方可复验实测案例工程（Board1 综合 + Board2 全系列电源）
 ```
 
 ## 设计取舍
