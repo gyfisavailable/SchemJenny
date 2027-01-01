@@ -153,14 +153,14 @@ python "<skill-dir>/scripts/schemedit.py" "<工程.eprj3>" --spec edit.json --ap
 立创综合库中的电源/模拟芯片原始符号常按物理封装引脚顺序排列（`SW`/`VIN`/`GND` 分散在四周），不利于左→右功率流画图。`schsym.py` 保持主体方框水平宽度不变、纵向按功能分组重排引脚（组间留 10 单位空隙、统一引脚长度），**100% 保留 `Pin Number` / `Footprint` / `Device` 映射（不影响 PCB 与 BOM）**；若原符号被其它页/其它器件共享，自动克隆独立 `Symbol UUID` 避免污染其它页，写后自动 IR 复验、失败字节级回滚：
 
 ```bash
-# 1. dry-run 预览左右引脚分组对照（--profile 默认 auto，自动识别 SMPS/通用芯片）
+# 1. dry-run 预览左右引脚分组对照（--profile 默认 auto，自动识别 smps / ldo / generic）
 python "<skill-dir>/scripts/schsym.py" "<工程.eprj3>" --page 电源测试/TPS63020 --ref U401
 
 # 2. 确认无误后落盘写入
 python "<skill-dir>/scripts/schsym.py" "<工程.eprj3>" --page 电源测试/TPS63020 --ref U401 --apply --yes
 
-# 可选：显式指定 profile（smps / generic）或自定义左右分组 JSON（--layout custom.json）
-python "<skill-dir>/scripts/schsym.py" "<工程.eprj3>" --page Schematic1/p10 --ref U100 --profile smps --apply --yes
+# 可选：显式指定 profile（smps / ldo / generic）或自定义左右分组 JSON（--layout custom.json）
+python "<skill-dir>/scripts/schsym.py" "<工程.eprj3>" --page 电源测试/TPS73601 --ref U503 --profile ldo --apply --yes
 ```
 
-> **推荐电源设计顺序**：先用 `schsym.py` 重绘主电源芯片符号 → 再将纯网表 `design.json` 交给 `schdesign.py`，自动推导 `buck_converter` / `boost_converter` / `buck_boost_converter` 功率流模板并完成 0 交叉布线。
+> **推荐电源设计顺序**：先用 `schsym.py` 重绘主电源芯片符号 → 再将纯网表 `design.json` 交给 `schdesign.py`，自动推导 `buck_converter` / `boost_converter` / `buck_boost_converter` / `ldo_regulator` 功率流模板并完成 0 交叉布线。

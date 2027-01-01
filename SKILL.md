@@ -141,7 +141,8 @@ python "<skill-dir>/scripts/schcheck.py" "<工程.eprj3>" --l0-only
     - `buck_converter`（同步/异步降压：`L` 接 `SW↔VOUT`，支持多脚 `VIN`/`SW` 汇流、异步续流肖特基二极管 `SS34` 与 `FB` 绕底回芯、`COMP` 串联 RC 补偿、5~9 脚紧凑芯片 `Cin` 自动上抬避让、`PGOOD` 右出）；
     - `boost_converter`（异步外置二极管 / 同步内置 `VOUT` 升压：`L` 接 `VIN↔SW`，顶部功率桥 + 水平整流二极管或右侧独立 `VOUT` 引脚群 + `BOOT`/`VCC` 旁路零交叉）；
     - `buck_boost_converter`（四开关升降压如 `TPS63020`：`L` 跨接 `L1↔L2`，电感水平拱架于芯片正上方，左侧 `VIN`/`Cin` + 控制阶梯，右侧 `VOUT`/`FB`/`Cout` + `PG`）；
-    - 配合 `scripts/schsym.py` 对原库散乱引脚做功能重绘（保持水平宽度与 100% 封装映射不变），三类拓扑均只需纯网表即可零交叉产出工业级布局。
+    - `ldo_regulator`（线性稳压/LDO 如 `AMS1117`/`TLV755P`/`TPS73601`/`LM317`：左 `VIN`/`Cin` + `EN` 控制支路，LDO 居中，右 `VOUT` 总线直连可选 `FB`/`ADJ` 分压及纹波电容 + `Cout` + `PG`）；
+    - 配合 `scripts/schsym.py` 对原库散乱或上下出脚的引脚做功能重绘（SMPS 保持原宽纵拉，窄框 LDO 自动保底扩宽防叠字，100% 不改封装映射），四类电源拓扑均只需纯网表即可零交叉产出工业级布局。
   - 运放电路：自动识别共享偏置分压（如 `VREF`）、反馈网络、输入分路、3 脚电位器分压竖链（自动引脚对齐 + 滑臂水平镜像朝向运放）与最长级联链（自动等高直连）；电源去耦电容自动抽离到下方独立行，避免侵入反馈走廊；
   - 单主芯片电路：≤16 脚小芯片（如 NE555/LDO/DC-DC）默认 `wire_direct: true` 与紧凑间距 `30`，自动合并 `VCC→…→GND` 定时/分压竖链；大芯片（>16 脚 MCU/ADC/FPGA）默认子块分桶、自动预留外围扇出走廊（`side_gap=75`）并支持 `diff_filter` 差分跨接+对地滤波、`radial` 径向直连与辅助 LDO/基准源共区布局；
   - 独立功能子分区：自动识别纯晶振区（`crystal_2pin`）、独立复位/按键区（`reset_block` / `series_parallel`）、纯接口排针阵列（`header_pins_left`）与独立电压基准/LDO（`ldo_3pin`）；
@@ -159,7 +160,7 @@ python "<skill-dir>/scripts/schcheck.py" "<工程.eprj3>" --l0-only
   - `layout_mode: "existing"`：沿用已有器件但按模板重排并清理旧线/旧旗标；
   - 省略 `layout_mode`：新建器件并按模板/自动推导布局。
 
-需要手工微调 `layout_groups` 槽位（`buck_converter`、`boost_converter`、`buck_boost_converter`、`opamp`、`sk_filter`、`mfb_filter`、`chip_container`、`series_parallel`、`series_chain`、`bridge_4arm` 等）时，查阅 `references/layout-templates.md` 与 `references/design-workflow.md`（或运行 `python "<skill-dir>/scripts/schdesign.py" "<工程.eprj3>" --templates`）。
+需要手工微调 `layout_groups` 槽位（`buck_converter`、`boost_converter`、`buck_boost_converter`、`ldo_regulator`、`opamp`、`sk_filter`、`mfb_filter`、`chip_container`、`series_parallel`、`series_chain`、`bridge_4arm` 等）时，查阅 `references/layout-templates.md` 与 `references/design-workflow.md`（或运行 `python "<skill-dir>/scripts/schdesign.py" "<工程.eprj3>" --templates`）。
 
 ---
 
@@ -190,7 +191,7 @@ python "<skill-dir>/scripts/schpatch.py" "<工程.eprj3>" --spec patch.json --ap
 | 导出/校验模块对外接口契约 / 多板多单元芯片校验 | `scripts/schmodule.py` / `schchip.py` | `references/module-interface.md` |
 | 用户指定 LCSC 料号时的综合库解析与放置（需开客户端） | `scripts/schlib.py` / `schplace.py` | `references/library-placement.md` |
 | 外部电路识别结果（`schemjenny.circuit/1`）转 `design.json` | `scripts/schimport.py` | `references/circuit-import.md` |
-| 芯片符号引脚功能重绘（SMPS 左入右出/四开关拱桥，不改封装映射） | `scripts/schsym.py` | `references/cli-reference.md` |
+| 芯片符号引脚功能重绘（SMPS / LDO 左入右出与四开关拱桥，不改封装映射） | `scripts/schsym.py` | `references/cli-reference.md` |
 | 专用运放滤波器入口（常规运放直接用 `schdesign.py`） | `scripts/schopamp.py` | `references/layout-templates.md` |
 | 底层图元原子写入（仅用于 `add_region` / `add_text` / `clear_region`） | `scripts/schemedit.py` | `references/edit-workflow.md` |
 

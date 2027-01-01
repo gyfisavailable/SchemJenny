@@ -27,8 +27,8 @@ def main() -> int:
     ap.add_argument(
         "--profile",
         default="auto",
-        choices=("auto", "smps", "buck", "dcdc", "generic"),
-        help="分组策略（默认 auto：自动识别开关电源 vs 通用 IC）",
+        choices=("auto", "smps", "buck", "dcdc", "ldo", "generic"),
+        help="分组策略（默认 auto：自动识别开关电源 / LDO / 通用 IC）",
     )
     ap.add_argument("--layout", default="", help="可选：自定义左右分组 JSON 文件路径")
     ap.add_argument("--clone", action="store_true", help="强制克隆独立 Symbol UUID（不改原符号）")

@@ -1895,7 +1895,7 @@ class Router:
             "COMP", "ITH", "ILIM", "OCSET", "CS", "ISEN",
             "EN", "ENA", "RUN", "CE", "SHDN", "ONOFF", "UVLO",
             # LDO / 电荷泵 / 内部 LDO 局部旁路脚（若被拆分多处供电则已写网名，不会进本函数）
-            "BYP", "NR", "CBYP", "CN", "C+", "C-", "CAP+", "CAP-", "FLY+", "FLY-",
+            "BYP", "NR", "CBYP", "CN", "SET", "SNS", "C+", "C-", "CAP+", "CAP-", "FLY+", "FLY-",
             "VREG", "VREG5", "INTVCC", "DRVCC", "VCC", "BIAS", "BP",
         }
         digit_strip_bases = {

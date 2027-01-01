@@ -160,7 +160,7 @@ def _token_matches(name: str, exact: tuple[str, ...], prefixes: tuple[str, ...] 
 
 
 def detect_symbol_profile(pins: list[tuple[str, str]]) -> str:
-    """根据引脚名自动识别是否属于开关电源（smps）芯片。"""
+    """根据引脚名自动识别芯片功能分组策略（``smps`` / ``ldo`` / ``generic``）。"""
     names = [_norm_name(nm) for _num, nm in pins]
     has_sw = any(
         _token_matches(nm, ("SW", "PH", "LX", "PHASE", "VSW", "SWC", "SWE", "OUTPUT", "L1", "L2"),
@@ -176,12 +176,125 @@ def detect_symbol_profile(pins: list[tuple[str, str]]) -> str:
         for nm in names
     )
     has_vin = any(
-        _token_matches(nm, ("VIN", "PVIN", "AVIN", "VSUP", "IN"), ("VIN", "PVIN", "AVIN"))
+        _token_matches(nm, ("VIN", "PVIN", "AVIN", "VSUP", "IN", "V_IN"), ("VIN", "PVIN", "AVIN"))
         for nm in names
     )
     if (has_sw and (has_vin or has_fb or has_bst)) or (has_bst and has_fb):
         return "smps"
+
+    # LDO / 线性稳压器：3~12 脚，同时具备 VIN/IN 与 VOUT/OUT，无差分/总线数字脚，
+    # 且绝大多数引脚属于线性稳压器典型引脚集合。
+    if 3 <= len(pins) <= 12 and has_vin:
+        has_vout = any(
+            _token_matches(nm, ("VOUT", "PVOUT", "AVOUT", "OUT", "V_OUT"), ("VOUT", "PVOUT", "AVOUT"))
+            for nm in names
+        )
+        has_non_ldo = any(
+            ("+" in nm or "-" in nm)
+            or _token_matches(
+                nm,
+                ("SDA", "SCL", "TX", "RX", "TXD", "RXD", "MOSI", "MISO", "SCLK", "CS", "NSS",
+                 "CLK", "XTAL", "OSC", "D+", "D-", "DP", "DM", "CANH", "CANL", "IN+", "IN-"),
+                ("GPIO", "PA", "PB", "PC", "PD", "IO", "AIN", "ADC", "DAC", "PWM", "CH"),
+            )
+            for nm in names
+        )
+        if has_vout and not has_non_ldo:
+            ldo_hits = sum(1 for nm in names if _is_ldo_known_pin(nm))
+            non_empty = sum(1 for nm in names if nm)
+            if non_empty >= 3 and ldo_hits >= max(3, int(non_empty * 0.8 + 0.999)):
+                return "ldo"
+
     return "generic"
+
+
+def _is_ldo_known_pin(norm_name: str) -> bool:
+    """判断归一化后的引脚名是否属于典型 LDO / 线性稳压器引脚集合。"""
+    n = norm_name
+    if not n:
+        return False
+    if n in ("ADJ(GND)", "GND(ADJ)", "GND/ADJ", "ADJ/GND", "NR/FB", "FB/NR", "NR/SS", "SS/NR", "ON/OFF"):
+        return True
+    parts = [t for t in re.split(r"[\s/()]+", n) if t]
+    if not parts:
+        return False
+    known_exact = {
+        "VIN", "PVIN", "AVIN", "VSUP", "IN", "V_IN", "VDD", "VCC",
+        "VOUT", "PVOUT", "AVOUT", "OUT", "V_OUT",
+        "GND", "AGND", "PGND", "DGND", "SGND", "VSS", "COM",
+        "EN", "ENA", "CE", "SHDN", "RUN", "ONOFF", "UVLO", "UV", "BIAS", "ILIM",
+        "FB", "FEEDBACK", "VFB", "VSENSE", "VOS", "SENSE", "SNS", "OUTS", "ADJ",
+        "NR", "BYP", "CBYP", "BP", "SS", "TRK", "SET",
+        "PGOOD", "PG", "PGFB", "POK", "PWRGD", "FAULT", "STAT", "FLG", "NPG",
+        "EP", "EPAD", "PAD", "DAP", "THERMAL", "EXP", "TAB", "POWERPAD", "PPAD", "EXPOSED",
+        "NC", "DNC", "N.C.",
+    }
+    known_prefixes = (
+        "VIN", "PVIN", "AVIN", "VOUT", "PVOUT", "AVOUT",
+        "GND", "AGND", "PGND", "EN", "SHDN", "FB", "VFB", "VSENSE",
+        "PG", "PGOOD", "POK", "EP", "NC", "DNC",
+    )
+    return all(_token_matches(tok, tuple(known_exact), known_prefixes) for tok in parts)
+
+
+def classify_pin_ldo(name: str, number: str) -> tuple[str, int, int, str, bool]:
+    """LDO / 线性稳压器芯片引脚功能分类。
+
+    返回 ``(side, group_rank, sub_rank, group_label, gap_before)``：
+    - 左侧（上→下）：VIN/IN → (空) → EN/CE/SHDN/BIAS → (空) → EP/NC
+    - 右侧（上→下）：VOUT/OUT → (空) → FB/ADJ/NR/BYP/SET → (空) → PG/FAULT → (空) → GND
+    """
+    n = _norm_name(name)
+
+    # 复合脚特判：AMS1117 等 SOT-223 的 ADJ(GND)/GND/ADJ 放右侧底部，固定版当 GND、可调版接右侧分压均顺手
+    if n in ("ADJ(GND)", "GND(ADJ)", "GND/ADJ", "ADJ/GND"):
+        return ("right", 40, 1, "gnd", True)
+    if n in ("NR/FB", "FB/NR", "NR/SS", "SS/NR"):
+        return ("right", 20, 0, "fb", True)
+
+    # 左侧：输入电源 VIN/IN
+    if _token_matches(n, ("VIN", "PVIN", "AVIN", "VSUP", "SUP", "IN", "V_IN", "VDD", "VCC"),
+                      ("VIN", "PVIN", "AVIN", "VSUP")):
+        return ("left", 10, 0, "vin", False)
+
+    # 左侧：使能与偏置控制 EN/CE/SHDN/BIAS/ILIM
+    if _token_matches(n, ("EN", "ENA", "RUN", "CE", "SHDN", "ON/OFF", "ONOFF", "UVLO", "EN/UV"),
+                      ("EN", "ENA", "SHDN", "UVLO")):
+        return ("left", 20, 0, "ctrl", True)
+    if _token_matches(n, ("BIAS", "VBIAS", "ILIM", "OCSET"), ("BIAS", "ILIM")):
+        return ("left", 20, 1, "ctrl", True)
+
+    # 左侧底部：EP 散热焊盘 & NC
+    if _token_matches(n, ("EP", "EPAD", "PAD", "DAP", "THERMAL", "EXP", "TAB", "POWERPAD", "PPAD", "EXPOSED"),
+                      ("EP", "EPAD", "THERMAL", "POWERPAD")):
+        return ("left", 30, 0, "ep_nc", True)
+    if _token_matches(n, ("NC", "DNC", "N/C", "N.C."), ("NC", "DNC")):
+        return ("left", 30, 1, "ep_nc", True)
+
+    # 右侧顶部：输出电源 VOUT/OUT
+    if _token_matches(n, ("VOUT", "PVOUT", "AVOUT", "OUT", "V_OUT"),
+                      ("VOUT", "PVOUT", "AVOUT")):
+        return ("right", 10, 0, "vout", False)
+
+    # 右侧中上部：反馈 / 调节 / 降噪旁路（FB/ADJ/SENSE/OUTS/NR/BYP/SET/SS）
+    if _token_matches(n, ("FB", "FEEDBACK", "VFB", "VSENSE", "VOS", "SENSE", "SNS", "OUTS", "ADJ",
+                          "SET", "NR", "BYP", "CBYP", "BP", "SS", "SS/TR", "TRK"),
+                      ("FB", "FEEDBACK", "VFB", "VSENSE", "VOS", "NR", "BYP", "SS")):
+        return ("right", 20, 0, "fb", True)
+
+    # 右侧中下部：电源良好 / 状态输出 PGOOD/PG/FAULT
+    if _token_matches(n, ("PGOOD", "PG", "POK", "PWRGD", "FAULT", "STAT", "FLG", "NPG"),
+                      ("PGOOD", "PG", "POK", "PWRGD", "FAULT")):
+        return ("right", 30, 0, "status", True)
+
+    # 右侧底部：地脚 GND/AGND/PGND
+    if _token_matches(n, ("AGND", "SGND", "GND_A"), ("AGND", "SGND")):
+        return ("right", 40, 0, "gnd", True)
+    if _token_matches(n, ("GND", "PGND", "DGND", "VSS", "AVSS", "DVSS", "COM"),
+                      ("GND", "PGND", "DGND", "VSS")):
+        return ("right", 40, 1, "gnd", True)
+
+    return ("right", 35, 0, "other", True)
 
 
 def classify_pin_smps(name: str, number: str) -> tuple[str, int, int, str, bool]:
@@ -502,7 +615,7 @@ def plan_symbol_redraw(
             old_rotation=float(val.get("rotation") or 0.0),
         ))
 
-    if len(raw_items) < 4:
+    if len(raw_items) < 3:
         plan.errors.append(f"{ref} 引脚数仅 {len(raw_items)} 个，无需重排")
         return plan
 
@@ -547,7 +660,12 @@ def plan_symbol_redraw(
     else:
         if eff_profile == "auto":
             eff_profile = detect_symbol_profile([(p.number, p.name) for p in raw_items])
-        classifier = classify_pin_smps if eff_profile in ("smps", "buck", "dcdc") else classify_pin_generic
+        if eff_profile in ("smps", "buck", "dcdc"):
+            classifier = classify_pin_smps
+        elif eff_profile == "ldo":
+            classifier = classify_pin_ldo
+        else:
+            classifier = classify_pin_generic
         left_entries: list[tuple[int, int, str, bool, PinRedrawItem]] = []
         right_entries: list[tuple[int, int, str, bool, PinRedrawItem]] = []
         for item in raw_items:
@@ -565,8 +683,23 @@ def plan_symbol_redraw(
     plan.left_rows = left_rows
     plan.right_rows = right_rows
 
-    # 保持原水平宽度（x1, x2 不动），纵向按最大行数对称拉伸并严格落在 10 单位栅格上
+    # 保持原水平宽度（x1, x2 不动）；但对原本上下出脚导致的超窄竖条框（如 40 宽 SOT-23-5 / SOT-223 LDO），
+    # 改为左右出脚时自动保底扩宽到足够容纳两侧 Pin Name 文字的最小 10 栅格宽度，避免文字居中相撞。
     x1, _old_y1, x2, _old_y2 = old_rect
+    if left_rows and right_rows:
+        max_l_ch = max((len(str(p.name or "")) for p in left_rows if p is not None), default=2)
+        max_r_ch = max((len(str(p.name or "")) for p in right_rows if p is not None), default=2)
+        min_w = max(60.0, float(((int((max_l_ch + max_r_ch) * 5.5 + 16.0) + 9) // 10) * 10))
+        cur_w = x2 - x1
+        if eff_profile == "ldo" and cur_w < min_w:
+            cx_rect = round(((x1 + x2) / 2.0) / 10.0) * 10.0
+            half_w = min_w / 2.0
+            # 确保半宽落在 10 栅格上（奇数 10 倍宽时右偏 5 -> 取偶数 10 倍保证两侧都在 10 栅格）
+            if int(min_w) % 20 != 0:
+                min_w += 10.0
+                half_w = min_w / 2.0
+            x1 = cx_rect - half_w
+            x2 = cx_rect + half_w
     n_rows = max(len(left_rows), len(right_rows), 1)
     # 顶部第一行 y：对齐到 10 单位整栅格，尽量贴近居中（如 13 行 -> +50 .. -70）
     top_y = float(round((n_rows - 1) / 2.0) - (1 if n_rows % 2 == 1 and n_rows >= 11 else 0)) * PIN_PITCH

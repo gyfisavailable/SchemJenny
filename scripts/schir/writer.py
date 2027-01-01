@@ -660,7 +660,19 @@ def create_page(
     page_title = title or f"P{n}"
     page_uuid = uuid.uuid4().hex[:16]
     now_ms = int(time.time() * 1000)
-    page_path = os.path.join(base_dir, f"p{n}.esch2")
+    # 与立创 EDA 专业版一致：磁盘文件名跟随图页标题（小写安全名），
+    # 避免重开工程时被 EDA 按旧文件名（p2/p3）覆写索引 title。
+    import re
+    safe_stem = re.sub(r'[<>:"/\\|?*]+', "_", str(page_title)).strip().lower()
+    if safe_stem:
+        cand_path = os.path.join(base_dir, f"{safe_stem}.esch2")
+        if os.path.exists(cand_path):
+            # 重复同标题调用时（如 test_repeated_create_page）沿用既有同名文件，避免留孤儿页
+            page_path = cand_path
+        else:
+            page_path = cand_path
+    else:
+        page_path = os.path.join(base_dir, f"p{n}.esch2")
 
     head_payload = {
         "docType": "SCH_PAGE",
@@ -798,3 +810,85 @@ def update_page_counts(project: Project, total_pages: int) -> None:
         new_payload["value"] = str(total_pages)
         line = record_line("ATTR", ctx.max_ticket + 1, attr_id, new_payload)
         append_page_lines(project, page.key, [line])
+
+
+def rename_page(
+    project: Project,
+    page_key: str,
+    new_title: str,
+    *,
+    rename_file: bool = True,
+) -> dict[str, Any]:
+    """按 SCH_PAGE UUID 三处同步重命名图页（.esch2 META.title + .eprj3 profile.sheets[uuid].title + 磁盘文件名）。
+
+    与立创 EDA 专业版界面手工重命名图页保持一致：
+    1. 更新目标图页内 ``SCH_PAGE`` 块的 ``META.title``；
+    2. 按 ``SCH_PAGE`` 的 ``DOCHEAD.uuid`` 精确匹配 ``.eprj3`` 的 ``profile.sheets[uuid].title``；
+    3. 可选将磁盘 ``<old>.esch2`` 重命名为 ``<new_title_lower>.esch2``（仅替换非法文件名字符，不覆盖其它文件）。
+    """
+    title = str(new_title or "").strip()
+    if not title:
+        raise ValueError("新图页名称不能为空")
+    ctx = load_page_context(project, page_key)
+    if ctx is None:
+        raise ValueError(f"找不到图页：{page_key}")
+    page_uuid = str(ctx.block.uuid or "").strip()
+    old_path = ctx.page.path
+
+    # 1. 更新 .esch2 中 SCH_PAGE 块的 META.title
+    meta = ctx.block.state().get(("META", "META")) or {}
+    old_title = str(meta.get("title") or ctx.page.page)
+    if meta.get("title") != title:
+        with open(old_path, encoding="utf-8") as fh:
+            raw_lines = fh.read().splitlines(keepends=False)
+        ins_idx = ctx.block.records[-1].line_no if ctx.block.records else ctx.block.start_line
+        if ins_idx > 0 and raw_lines[ins_idx - 1].strip() and not raw_lines[ins_idx - 1].endswith("|"):
+            raw_lines[ins_idx - 1] += "|"
+        new_meta = dict(meta)
+        new_meta["title"] = title
+        raw_lines.insert(ins_idx, record_line("META", ctx.max_ticket + 1, "META", new_meta))
+        tmp = old_path + ".schemjenny.tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n".join(raw_lines) + "\n")
+        os.replace(tmp, old_path)
+
+    # 2. 按 UUID 精准更新 .eprj3 的 profile.sheets[uuid].title
+    index_path = project.path
+    with open(index_path, encoding="utf-8") as fh:
+        idx_data = json.load(fh)
+    sheets = (idx_data.get("profile") or {}).get("sheets") or {}
+    index_updated = False
+    if page_uuid and isinstance(sheets.get(page_uuid), dict):
+        now_ms = str(int(time.time() * 1000))
+        sheets[page_uuid]["title"] = title
+        sheets[page_uuid]["updateTime"] = now_ms
+        sheets[page_uuid]["version"] = now_ms
+        index_updated = True
+        tmp_idx = index_path + ".schemjenny.tmp"
+        with open(tmp_idx, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(idx_data, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp_idx, index_path)
+
+    # 3. 同步重命名磁盘上的 .esch2 文件（与 EDA 手工重命名一致，使用小写安全文件名）
+    new_path = old_path
+    if rename_file:
+        import re
+        safe_stem = re.sub(r'[<>:"/\\|?*]+', "_", title).strip().lower()
+        if safe_stem:
+            cand = os.path.join(os.path.dirname(old_path), f"{safe_stem}.esch2")
+            if os.path.normcase(cand) != os.path.normcase(old_path):
+                if not os.path.exists(cand):
+                    os.replace(old_path, cand)
+                    new_path = cand
+            elif os.path.basename(cand) != os.path.basename(old_path):
+                os.replace(old_path, cand)
+                new_path = cand
+
+    return {
+        "page_uuid": page_uuid,
+        "old_title": old_title,
+        "new_title": title,
+        "old_path": old_path,
+        "new_path": new_path,
+        "index_updated": index_updated,
+    }

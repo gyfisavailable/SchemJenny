@@ -2317,6 +2317,12 @@ def infer_layout_groups(
         small_aux = [c for c in passives if _is_aux_ic_comp(c, comp_pin_net, flag_templates)]
         if len(small_aux) == 1:
             rem_p = [c for c in passives if c.ref != small_aux[0].ref]
+            if not headers:
+                ldo_groups, ldo_notes = _infer_ldo_regulator_group(
+                    small_aux[0], rem_p, comp_pin_net, net_pins, flag_templates,
+                )
+                if ldo_groups:
+                    return ldo_groups, ldo_notes
             return _infer_single_ic_groups(
                 small_aux[0], rem_p, headers, comp_pin_net, net_pins, flag_templates, patterns,
             )
@@ -2434,6 +2440,11 @@ def infer_layout_groups(
                 )
                 if boost_groups:
                     return boost_groups, boost_notes
+                ldo_groups, ldo_notes = _infer_ldo_regulator_group(
+                    main_ic, rem_passives, comp_pin_net, net_pins, flag_templates,
+                )
+                if ldo_groups:
+                    return ldo_groups, ldo_notes
             return _infer_single_ic_groups(
                 main_ic, rem_passives, headers, comp_pin_net, net_pins,
                 flag_templates, patterns, aux_ics=extra_ics + small_aux,
@@ -2693,6 +2704,197 @@ def _infer_buck_boost_converter_group(
                 "slots": {c.ref: "part" for c in rem2},
             })
     return groups, notes
+
+
+def _infer_ldo_regulator_group(
+    chip: Any,
+    passives: list[Any],
+    comp_pin_net: dict[str, dict[str, str]],
+    net_pins: dict[str, list[tuple[str, str]]],
+    flag_templates: set[str] | None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """纯网表自动识别 LDO / 线性稳压器拓扑（固定输出、带 EN/PG/NR、可调 FB/ADJ 分压 + 纹波电容）。"""
+    from .symredraw import classify_pin_ldo, detect_symbol_profile
+
+    pin_pairs = [(str(p.number), str(getattr(p, "name", "") or "")) for p in chip.part.pins]
+    if detect_symbol_profile(pin_pairs) != "ldo":
+        return [], []
+
+    c_pnet = comp_pin_net.get(chip.ref, {})
+    passive_by_ref = {c.ref: c for c in passives}
+
+    pins_by_group: dict[str, list[tuple[str, str, str]]] = {}
+    for p in chip.part.pins:
+        pnum = str(p.number)
+        pname = str(getattr(p, "name", "") or "")
+        net = c_pnet.get(pnum, "")
+        _side, _gr, _sr, glabel, _gap = classify_pin_ldo(pname, pnum)
+        pins_by_group.setdefault(glabel, []).append((pnum, pname, net))
+
+    vin_net = next((n for _num, _nm, n in pins_by_group.get("vin", []) if n and not is_gnd(n)), "")
+    vout_net = next((n for _num, _nm, n in pins_by_group.get("vout", []) if n and n != vin_net and not is_gnd(n)), "")
+    if not vin_net or not vout_net:
+        return [], []
+
+    # 识别地网与 FB/ADJ/NR/SET 反馈或旁路网
+    # 注意：AMS1117-ADJ 的 ADJ(GND) 脚在 symredraw 中归 gnd 组，但若其实际连到非 GND 网则按 fb_net 处理
+    fb_net = next(
+        (n for _num, _nm, n in pins_by_group.get("fb", []) if n and not is_gnd(n) and n not in (vin_net, vout_net)),
+        "",
+    )
+    if not fb_net:
+        for _num, nm, n in pins_by_group.get("gnd", []):
+            if n and not is_gnd(n) and n not in (vin_net, vout_net) and "ADJ" in nm.upper():
+                fb_net = n
+                break
+    gnd_net = next((n for _num, _nm, n in pins_by_group.get("gnd", []) if n and is_gnd(n)), "GND")
+
+    claimed: set[str] = {chip.ref}
+
+    # 1. FB/ADJ/NR/SET 外围：分压电阻 (fb_top, fb_bot)、可选前馈电容 (fb_cff)、可选对地旁路/纹波电容 (fb_shunts)
+    fb_top = ""
+    fb_bot = ""
+    fb_cff = ""
+    fb_shunts: list[str] = []
+    if fb_net:
+        for ref, _ in sorted(net_pins.get(fb_net, [])):
+            if ref in claimed or ref not in passive_by_ref:
+                continue
+            pair = _two_pin_nets(ref, comp_pin_net)
+            if pair is None or fb_net not in pair:
+                continue
+            other = pair[1] if pair[0] == fb_net else pair[0]
+            if other == vout_net:
+                if _is_resistor_ref(ref) and not fb_top:
+                    fb_top = ref
+                elif _is_cap_ref(ref) and not fb_cff:
+                    fb_cff = ref
+            elif is_gnd(other):
+                if _is_resistor_ref(ref) and not fb_bot:
+                    fb_bot = ref
+                elif _is_cap_ref(ref) or _is_resistor_ref(ref):
+                    fb_shunts.append(ref)
+        for r_fb in (fb_top, fb_bot, fb_cff):
+            if r_fb:
+                claimed.add(r_fb)
+        claimed.update(fb_shunts)
+
+    # 2. 输入电容 Cin（小容值靠近芯片，大容值靠外）
+    cin: list[str] = []
+    for ref, _ in sorted(net_pins.get(vin_net, [])):
+        if ref in claimed or ref not in passive_by_ref or not _is_cap_ref(ref):
+            continue
+        pair = _two_pin_nets(ref, comp_pin_net)
+        if pair is not None and vin_net in pair:
+            other = pair[1] if pair[0] == vin_net else pair[0]
+            if is_gnd(other) and ref not in cin:
+                cin.append(ref)
+    cin.sort(key=lambda r: (_parse_cap_farads(passive_by_ref[r].value), r))
+    claimed.update(cin)
+
+    # 3. 输出电容 Cout
+    cout: list[str] = []
+    for ref, _ in sorted(net_pins.get(vout_net, [])):
+        if ref in claimed or ref not in passive_by_ref or not _is_cap_ref(ref):
+            continue
+        pair = _two_pin_nets(ref, comp_pin_net)
+        if pair is not None and vout_net in pair:
+            other = pair[1] if pair[0] == vout_net else pair[0]
+            if is_gnd(other) and ref not in cout:
+                cout.append(ref)
+    cout.sort(key=lambda r: (_parse_cap_farads(passive_by_ref[r].value), r))
+    claimed.update(cout)
+
+    # 4. 左侧控制脚外围（EN/CE/SHDN/BIAS/ILIM 等）
+    ctrl_branches: list[dict[str, Any]] = []
+    for pnum, pname, pnet in pins_by_group.get("ctrl", []):
+        if not pnet or _is_rail(pnet, flag_templates) or pnet in (vin_net, vout_net, fb_net):
+            continue
+        tops: list[tuple[str, str]] = []
+        bots: list[str] = []
+        for ref, _ in sorted(net_pins.get(pnet, [])):
+            if ref in claimed or ref not in passive_by_ref:
+                continue
+            pair = _two_pin_nets(ref, comp_pin_net)
+            if pair is None or pnet not in pair:
+                continue
+            other = pair[1] if pair[0] == pnet else pair[0]
+            if is_gnd(other):
+                bots.append(ref)
+            elif other:
+                tops.append((ref, other))
+        if tops and bots:
+            tref, tnet = tops[0]
+            bref = bots[0]
+            claimed.update([tref, bref])
+            ctrl_branches.append({
+                "pin_num": pnum, "pin_name": pname, "pin_net": pnet,
+                "kind": "divider", "top_ref": tref, "bot_ref": bref, "top_net": tnet,
+            })
+        elif bots:
+            bref = bots[0]
+            claimed.add(bref)
+            ctrl_branches.append({
+                "pin_num": pnum, "pin_name": pname, "pin_net": pnet,
+                "kind": "shunt", "bot_ref": bref,
+            })
+        elif tops:
+            tref, tnet = tops[0]
+            claimed.add(tref)
+            ctrl_branches.append({
+                "pin_num": pnum, "pin_name": pname, "pin_net": pnet,
+                "kind": "pull", "top_ref": tref, "top_net": tnet,
+            })
+
+    # 5. 右侧状态输出上拉（PG / PGOOD / FAULT）
+    pgood_pulls: list[dict[str, Any]] = []
+    for pnum, pname, pnet in pins_by_group.get("status", []):
+        if not pnet or _is_rail(pnet, flag_templates):
+            continue
+        for ref, _ in sorted(net_pins.get(pnet, [])):
+            if ref in claimed or ref not in passive_by_ref or not _is_resistor_ref(ref):
+                continue
+            pair = _two_pin_nets(ref, comp_pin_net)
+            if pair is None or pnet not in pair:
+                continue
+            other = pair[1] if pair[0] == pnet else pair[0]
+            if other and not is_gnd(other):
+                claimed.add(ref)
+                pgood_pulls.append({
+                    "pin_num": pnum, "pin_name": pname, "pin_net": pnet,
+                    "ref": ref, "pull_net": other,
+                })
+                break
+
+    members = [chip.ref] + sorted(r for r in claimed if r != chip.ref)
+    unclaimed = sorted(r for r in passive_by_ref if r not in claimed)
+    members.extend(unclaimed)
+
+    ldo_group: dict[str, Any] = {
+        "label": f"{chip.ref} LDO 线性稳压电源",
+        "template": "ldo_regulator",
+        "place": "center",
+        "members": members,
+        "ldo_roles": {
+            "chip": chip.ref,
+            "vin_net": vin_net,
+            "vout_net": vout_net,
+            "fb_net": fb_net,
+            "gnd_net": gnd_net,
+            "fb_top": fb_top,
+            "fb_bot": fb_bot,
+            "fb_cff": fb_cff,
+            "fb_shunts": fb_shunts,
+            "cin": cin,
+            "cout": cout,
+            "ctrl_branches": ctrl_branches,
+            "pgood_pulls": pgood_pulls,
+        },
+    }
+    mode_tag = "可调" if (fb_top and fb_bot) else ("低噪/旁路" if (fb_net and (fb_bot or fb_shunts)) else "固定")
+    return [ldo_group], [
+        f"自动推导 LDO 线性稳压模板：{chip.ref}（{mode_tag}，{vin_net} -> {vout_net}）"
+    ]
 
 
 # ---------------------------------------------------------------------------

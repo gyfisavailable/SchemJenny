@@ -30,8 +30,8 @@ SchemJenny 是一个可直接安装的 Agent Skill，面向**嘉立创EDA（LCED
 | `schemedit.py` | 指定功能分区内放元件、连线、加文字、新建分区 |
 | `schreplace.py` | 通用模块替换（接口保持型）：给新网表，在模块区域内复用布局/布线重建 |
 | `schrebuild.py` | 一级分区重建：自动找更宽松位置，本页放不下自动新建图页 |
-| `schdesign.py` | 网表驱动设计：AI 只给器件+网络，脚本自动推导模板（含 Buck/Boost/Buck-Boost 开关电源三拓扑与运放级联）、合成电源旗标、省略冗余局部网名、混合布线与网表复验 |
-| `schsym.py` | 芯片符号引脚功能重绘：保宽纵拉、按功能左右分组（SMPS 左入右出 / 四开关 `L1`/`L2` 顶部拱桥），100% 保留封装映射，跨页共享自动克隆 |
+| `schdesign.py` | 网表驱动设计：AI 只给器件+网络，脚本自动推导模板（含 Buck/Boost/Buck-Boost/LDO 四大电源拓扑与运放级联）、合成电源旗标、省略冗余局部网名、混合布线与网表复验 |
+| `schsym.py` | 芯片符号引脚功能重绘：保宽纵拉、按功能左右分组（SMPS / LDO 左入右出、四开关 `L1`/`L2` 顶部拱桥、窄框自动扩宽防叠字），100% 保留封装映射，跨页共享自动克隆 |
 | `schfix.py` | 受控修正：对高置信问题生成修正计划（控制脚极性接反、去耦容值不足），写后复验 |
 | `schpartition.py` | 分区规范校验：一级分区框 / `design.json` 的二级分组 |
 | `schpage.py` · `schpart.py` | 新建图页并画分区框 · 无框时自动推断一级分区 |
@@ -53,6 +53,20 @@ python scripts/schcopy.py <工程.eprj3> --spec copy.json --apply --yes
 `schcopy.py` 负责：新建目标页 → 拷内嵌符号/封装文档 → 位号避让重排 → 改值/删器件/去网络短接符/改网名 → 目标页删旧件、改网名、按引脚改网 → 写后连通性分组复验。spec 写法与规则见 `references/copy-workflow.md`。
 
 ## 测试案例
+
+### 官方可验证完整工程：`SchemJenny_Showcase`（23 页 · 354 器件）
+
+仓库内置完整可复验的立创 EDA 专业版实测工程 [examples/SchemJenny_Showcase](examples/SchemJenny_Showcase/)（同时在 [GitHub Releases](https://github.com/gyfisavailable/SchemJenny/releases) 提供约 2.2 MB 的单文件归档 `SchemJenny_Showcase.epro`，下载后可直接拖入立创 EDA 专业版打开），涵盖：
+
+- **`Board2 / 电源测试`（14 页 · 0 ERROR）**：全系列电源拓扑由纯网表全脚本自动生成（**6 款 Buck** `TPS568230`/`MP1584`/`TPS5430`/`LM2596`/`SY8089`/`TPS563201` + **3 款 Boost** `MT3608`/`XL6009`/`TPS61088` + **1 款 Buck-Boost** `TPS63020` + **4 款 LDO** `AMS1117`/`TLV75533`/`TPS73601`/`LM317`），全部 0 交叉、0 多余局部网名。
+- **`Board1 / Schematic1`（9 页 · 100% 网表等价）**：高速 ADC（`SGM5100`+`ADA4937` A3 多分区）、`STM32F103` 最小系统、`ADS1256` 精密采集、`SL2.1A` USB Hub、`NE555`+`LM324` 模拟信号链、`AD8302` 射频检波、多运放与 LDO 综合、以及跨页多单元 `U99A/B` ↔ `U99C/D`。
+
+详细 23 页清单见 [examples/SchemJenny_Showcase/README.md](examples/SchemJenny_Showcase/README.md)，克隆仓库后可直接一键体检复验：
+
+```bash
+python scripts/schcheck.py examples/SchemJenny_Showcase/schemjenny_showcase.eprj3 --board Board2
+python scripts/schcheck.py examples/SchemJenny_Showcase/schemjenny_showcase.eprj3 --board Board1
+```
 
 以下截图均来自实际测试工程（在立创EDA专业版中打开的效果），点击图片可看原图。
 

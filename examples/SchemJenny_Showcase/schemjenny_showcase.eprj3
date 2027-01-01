@@ -1,0 +1,316 @@
+{
+  "name": "SchemJenny_Showcase",
+  "owner_uuid": "0819f05c4eef4c71ace90d822a990e87",
+  "creator_uuid": "0819f05c4eef4c71ace90d822a990e87",
+  "created_at": "2026-12-04 19:01:50",
+  "updated_at": "2027-01-01 12:12:53",
+  "modifier_uuid": "0819f05c4eef4c71ace90d822a990e87",
+  "content": "",
+  "archive": false,
+  "cbb_project": 0,
+  "thumb": "",
+  "ticket": 24,
+  "g_ticket": 24,
+  "boards": [],
+  "block_symbol_attrs_groups": {},
+  "default_sheet": "27e18382e4bb585c",
+  "branch_uuid": "",
+  "pcb_count": 0,
+  "format": "folder",
+  "profile": {
+    "boards": {
+      "33c73ad55a35f682": {
+        "uuid": "33c73ad55a35f682",
+        "title": "Board1",
+        "zIndex": 1
+      },
+      "bbbfe4fb973fd38c": {
+        "uuid": "bbbfe4fb973fd38c",
+        "title": "Board2",
+        "zIndex": 2
+      }
+    },
+    "schematics": {
+      "8d9b89a36fc75587": {
+        "uuid": "8d9b89a36fc75587",
+        "name": "Schematic1",
+        "board": "33c73ad55a35f682",
+        "source": "",
+        "version": "1798776327552",
+        "updateTime": 1798776327552
+      },
+      "a8b9e5eca2fd8f0a": {
+        "uuid": "a8b9e5eca2fd8f0a",
+        "name": "电源测试",
+        "board": "bbbfe4fb973fd38c",
+        "source": "",
+        "version": "1798774849603",
+        "updateTime": 1798774849603
+      }
+    },
+    "sheets": {
+      "26d09d66a8f9443f": {
+        "uuid": "26d09d66a8f9443f",
+        "title": "AD8302_RF检波",
+        "schematic_uuid": "8d9b89a36fc75587",
+        "zIndex": 6,
+        "source": "",
+        "version": "1798599531683",
+        "updateTime": 1798599531683
+      },
+      "f7ab4a96a0504a5f": {
+        "uuid": "f7ab4a96a0504a5f",
+        "title": "ADS1256_精密ADC",
+        "schematic_uuid": "8d9b89a36fc75587",
+        "zIndex": 7,
+        "source": "",
+        "version": "1798599563226",
+        "updateTime": 1798599563226
+      },
+      "6c508d1cdc3d457d": {
+        "uuid": "6c508d1cdc3d457d",
+        "title": "NE555_LM324_模拟信号链",
+        "schematic_uuid": "8d9b89a36fc75587",
+        "zIndex": 5,
+        "source": "",
+        "version": "1798615257401",
+        "updateTime": 1798615257401
+      },
+      "27e18382e4bb585c": {
+        "uuid": "27e18382e4bb585c",
+        "title": "SGM5100_高速ADC",
+        "schematic_uuid": "8d9b89a36fc75587",
+        "zIndex": 1,
+        "source": "",
+        "version": "1798533303724",
+        "updateTime": 1798533303724
+      },
+      "18b4dd864ab24e6b": {
+        "uuid": "18b4dd864ab24e6b",
+        "title": "SL2.1A_USB_HUB",
+        "schematic_uuid": "8d9b89a36fc75587",
+        "zIndex": 4,
+        "source": "",
+        "version": "1798599496409",
+        "updateTime": 1798599496409
+      },
+      "0b2eebbc77ab4121": {
+        "uuid": "0b2eebbc77ab4121",
+        "title": "STM32F103_最小系统",
+        "schematic_uuid": "8d9b89a36fc75587",
+        "zIndex": 2,
+        "source": "",
+        "version": "1798599445486",
+        "updateTime": 1798599445486
+      },
+      "f20a72010e9d4097": {
+        "uuid": "f20a72010e9d4097",
+        "title": "多运放与LDO综合",
+        "schematic_uuid": "8d9b89a36fc75587",
+        "zIndex": 7,
+        "source": "",
+        "version": "1798776327552",
+        "updateTime": 1798776327552
+      },
+      "8e29ce4b27cc47b1": {
+        "uuid": "8e29ce4b27cc47b1",
+        "title": "跨页运放_前级U99AB",
+        "schematic_uuid": "8d9b89a36fc75587",
+        "zIndex": 8,
+        "source": "",
+        "version": "1798694596973",
+        "updateTime": 1798694596973
+      },
+      "a938ef51cc724414": {
+        "uuid": "a938ef51cc724414",
+        "title": "跨页运放_后级U99CD",
+        "schematic_uuid": "8d9b89a36fc75587",
+        "zIndex": 9,
+        "source": "",
+        "version": "1798694599463",
+        "updateTime": 1798694599463
+      },
+      "38e279e34dcc41bd": {
+        "uuid": "38e279e34dcc41bd",
+        "title": "AMS1117",
+        "schematic_uuid": "a8b9e5eca2fd8f0a",
+        "zIndex": 11,
+        "source": "",
+        "version": "1798773174793",
+        "updateTime": 1798773174793
+      },
+      "1db4fa0ad562453d": {
+        "uuid": "1db4fa0ad562453d",
+        "title": "LM2596",
+        "schematic_uuid": "a8b9e5eca2fd8f0a",
+        "zIndex": 4,
+        "source": "",
+        "version": "1798709317247",
+        "updateTime": 1798709317247
+      },
+      "cc9acbf2a475472b": {
+        "uuid": "cc9acbf2a475472b",
+        "title": "LM317",
+        "schematic_uuid": "a8b9e5eca2fd8f0a",
+        "zIndex": 14,
+        "source": "",
+        "version": "1798773217378",
+        "updateTime": 1798773217378
+      },
+      "31ad8e4f606047ed": {
+        "uuid": "31ad8e4f606047ed",
+        "title": "MP1584",
+        "schematic_uuid": "a8b9e5eca2fd8f0a",
+        "zIndex": 2,
+        "source": "",
+        "version": "1798709315895",
+        "updateTime": 1798709315895
+      },
+      "fc3dc66d1edf477d": {
+        "uuid": "fc3dc66d1edf477d",
+        "title": "MT3608",
+        "schematic_uuid": "a8b9e5eca2fd8f0a",
+        "zIndex": 7,
+        "source": "",
+        "version": "1798717380301",
+        "updateTime": 1798717380301
+      },
+      "260ca215cf064445": {
+        "uuid": "260ca215cf064445",
+        "title": "SY8089",
+        "schematic_uuid": "a8b9e5eca2fd8f0a",
+        "zIndex": 5,
+        "source": "",
+        "version": "1798709317825",
+        "updateTime": 1798709317825
+      },
+      "62f7dd3bab834324": {
+        "uuid": "62f7dd3bab834324",
+        "title": "TLV75533",
+        "schematic_uuid": "a8b9e5eca2fd8f0a",
+        "zIndex": 12,
+        "source": "",
+        "version": "1798773189881",
+        "updateTime": 1798773189881
+      },
+      "a5046d4da6804f7a": {
+        "uuid": "a5046d4da6804f7a",
+        "title": "TPS5430",
+        "schematic_uuid": "a8b9e5eca2fd8f0a",
+        "zIndex": 3,
+        "source": "",
+        "version": "1798773098443",
+        "updateTime": 1798773098443
+      },
+      "6f30b92598484a5d": {
+        "uuid": "6f30b92598484a5d",
+        "title": "TPS563201",
+        "schematic_uuid": "a8b9e5eca2fd8f0a",
+        "zIndex": 6,
+        "source": "",
+        "version": "1798709318414",
+        "updateTime": 1798709318414
+      },
+      "2adb8647cd803d93": {
+        "uuid": "2adb8647cd803d93",
+        "title": "TPS568230",
+        "schematic_uuid": "a8b9e5eca2fd8f0a",
+        "zIndex": 1,
+        "source": "",
+        "version": "1798773144348",
+        "updateTime": 1798773144348
+      },
+      "fc3a21f264464162": {
+        "uuid": "fc3a21f264464162",
+        "title": "TPS61088",
+        "schematic_uuid": "a8b9e5eca2fd8f0a",
+        "zIndex": 9,
+        "source": "",
+        "version": "1798718123267",
+        "updateTime": 1798718123267
+      },
+      "50558ad3a79542c0": {
+        "uuid": "50558ad3a79542c0",
+        "title": "TPS63020",
+        "schematic_uuid": "a8b9e5eca2fd8f0a",
+        "zIndex": 10,
+        "source": "",
+        "version": "1798774849603",
+        "updateTime": 1798774849603
+      },
+      "1ed88689948b45d5": {
+        "uuid": "1ed88689948b45d5",
+        "title": "TPS73601",
+        "schematic_uuid": "a8b9e5eca2fd8f0a",
+        "zIndex": 13,
+        "source": "",
+        "version": "1798773204847",
+        "updateTime": 1798773204847
+      },
+      "de19f6b514c741ea": {
+        "uuid": "de19f6b514c741ea",
+        "title": "XL6009",
+        "schematic_uuid": "a8b9e5eca2fd8f0a",
+        "zIndex": 8,
+        "source": "",
+        "version": "1798717381181",
+        "updateTime": 1798717381181
+      }
+    },
+    "pcbs": {
+      "fd74fc42df2d0a81": {
+        "uuid": "fd74fc42df2d0a81",
+        "title": "PCB1",
+        "board": "33c73ad55a35f682",
+        "parent_uuid": "",
+        "source": "",
+        "version": "1796382136957",
+        "updateTime": 1796382136957
+      },
+      "2a565ed9fca57d85": {
+        "uuid": "2a565ed9fca57d85",
+        "title": "PCB2",
+        "board": "bbbfe4fb973fd38c",
+        "parent_uuid": "",
+        "source": "",
+        "version": "1798702942650",
+        "updateTime": 1798702942650
+      }
+    },
+    "panels": {
+      "6ff88445b7f1d46f": {
+        "uuid": "6ff88445b7f1d46f",
+        "title": "Panel1",
+        "zIndex": null
+      }
+    },
+    "blockSymbols": {},
+    "owner": {
+      "uuid": "0819f05c4eef4c71ace90d822a990e87"
+    },
+    "simSchematics": {},
+    "simulations": {}
+  },
+  "config": {
+    "defaultSheet": "83e396ba7b20e962",
+    "settings": {
+      "UNIVERSAL": {
+        "dataType": "UNIVERSAL",
+        "data": {
+          "allowLibRename": true,
+          "defaultNetName": true,
+          "wireMultipleNet": true,
+          "netFlagCrossLayerConnection": true,
+          "netLabelCrossPageConnection": true,
+          "busGenerateNetClass": true,
+          "relevanceDisplayRow": "SINGLE",
+          "relevanceBelongSchPage": "NAME",
+          "relevanceLocation": "ZONE",
+          "multipartCrossLayer": true,
+          "nonElectronicAddIntoBom": false,
+          "nonElectronicUpdatePcb": false
+        }
+      }
+    }
+  }
+}

@@ -591,6 +591,19 @@ TEMPLATES: tuple[Template, ...] = (
         ),
     ),
     Template(
+        name="ldo_regulator",
+        desc="LDO / 线性稳压电源左→右功率流模板：左侧 VIN 输入母线串联 Cin 电容排与 EN/SHDN 控制支路，"
+             "LDO 居中，右侧 VOUT 输出母线串联可选 FB/ADJ 分压（及前馈/纹波电容）与 Cout 输出电容排，"
+             "右下方排布 PG 状态上拉与 GND。",
+        default_place="center",
+        topology="ldo_regulator",
+        requires_slots=False,
+        slots=_slots(
+            Slot("chip", "LDO 线性稳压主芯片", 0.0, 0.0, rot=(0.0,)),
+            Slot("part", "LDO 外围器件（自动按网表归位）", 0.0, 0.0, repeat=True),
+        ),
+    ),
+    Template(
         name="opamp",
         desc="运放通用模板（参照手工“运放通用模板”画法）：运放居中，输入在左、输出在右。"
              "children 用 at 指定占位：in+ / in-（输入串联位，水平、贴同侧引脚高度）、"
@@ -6865,6 +6878,465 @@ def _layout_buck_boost_converter(ctx: SolveContext) -> Fragment:
     return frag
 
 
+@register_topology("ldo_regulator")
+def _layout_ldo_regulator(ctx: SolveContext) -> Fragment:
+    """LDO / 线性稳压器左→右电源流布局求解器（左 Cin+EN -> LDO -> 右 VOUT+FB/ADJ+Cout）。"""
+    region = ctx.region
+    if region is None:
+        raise TemplateError("ldo_regulator 模板需要 region（分区边界）")
+    by_ref = ctx.by_ref
+    roles = ctx.options.get("ldo_roles") or {}
+    if not isinstance(roles, dict):
+        roles = {}
+    chip_ref = str(roles.get("chip") or "")
+    chip_refs = [chip_ref] if chip_ref in by_ref else [
+        r for r in (ctx.grouped.get("chip") or []) if r in by_ref
+    ]
+    if not chip_refs and by_ref:
+        chip_refs = [max(by_ref.values(), key=lambda c: (len(c.part.pins), c.ref)).ref]
+    if len(chip_refs) != 1:
+        raise TemplateError(
+            f"ldo_regulator 模板需要且只需要一颗主芯片（chip 槽）；收到：{'、'.join(chip_refs) or '无'}"
+        )
+    chip = by_ref[chip_refs[0]]
+    chip.rotation, chip.mirror = 0.0, False
+    chip.bbox = pin_bbox(chip.part, 0.0, False)
+    cx0 = round((region.x1 + region.x2) / 2.0 / 5.0) * 5.0
+    cy0 = round((region.y1 + region.y2) / 2.0 / 5.0) * 5.0
+    _set_center(chip, cx0, cy0)
+
+    nets = merge_net_sources(ctx.net_groups or {}, ctx.nets)
+    pin_net = _pin_net_map(nets)
+
+    offs = rotated_offsets(chip.part, 0.0, False)
+    chip_pins = {str(n): (round(chip.x + ox, 4), round(chip.y + oy, 4)) for n, (ox, oy) in offs.items()}
+    rx = max(xy[0] for xy in chip_pins.values())
+    lx = min(xy[0] for xy in chip_pins.values())
+    mid_x = (lx + rx) / 2.0
+
+    def _chip_pins_for_net(net_name: str, prefer_side: str = "") -> list[tuple[str, tuple[float, float]]]:
+        hits = [
+            (num, xy) for num, xy in chip_pins.items()
+            if net_name and pin_net.get((chip.ref, num)) == net_name
+        ]
+        if prefer_side == "right":
+            rs = [h for h in hits if h[1][0] >= mid_x]
+            if rs:
+                hits = rs
+        elif prefer_side == "left":
+            ls = [h for h in hits if h[1][0] <= mid_x]
+            if ls:
+                hits = ls
+        hits.sort(key=lambda h: (-h[1][1], h[0]))
+        return hits
+
+    vin_net = str(roles.get("vin_net") or "")
+    vout_net = str(roles.get("vout_net") or "")
+    fb_net = str(roles.get("fb_net") or "")
+    gnd_net = str(roles.get("gnd_net") or "GND")
+
+    placed_comps: list[Any] = [chip]
+    placed_refs: set[str] = {chip.ref}
+    slot_of: dict[str, str] = {chip.ref: "chip"}
+    warnings: list[str] = []
+
+    # ---- 1. 右侧输出级：VOUT 总线 + 可选 FB/ADJ 分压或 NR/SET 旁路 + Cout 输出电容排 ----
+    from .patterns import is_gnd
+    vout_hits = _chip_pins_for_net(vout_net, prefer_side="right")
+    y_vout_top = vout_hits[0][1][1] if vout_hits else round(chip.y + 20.0, 4)
+    has_right_gnd = any(
+        xy[0] >= mid_x and is_gnd(pin_net.get((chip.ref, num), ""))
+        for num, xy in chip_pins.items()
+    )
+
+    fb_top_ref = str(roles.get("fb_top") or "")
+    fb_bot_ref = str(roles.get("fb_bot") or "")
+    fb_cff_ref = str(roles.get("fb_cff") or "")
+    fb_shunt_refs = [r for r in (roles.get("fb_shunts") or []) if r in by_ref and r not in placed_refs]
+
+    fb_top_comp = by_ref.get(fb_top_ref) if (fb_top_ref and fb_top_ref not in placed_refs) else None
+    fb_bot_comp = by_ref.get(fb_bot_ref) if (fb_bot_ref and fb_bot_ref not in placed_refs) else None
+    fb_cff_comp = by_ref.get(fb_cff_ref) if (fb_cff_ref and fb_cff_ref not in placed_refs) else None
+
+    # 若芯片右侧底部有 GND 脚，FB/Cout 留足横向净空给芯片 GND 短线与朝下旗标
+    fb_x = round(rx + (58.0 if has_right_gnd else 45.0), 4)
+    right_cursor_x = round(rx + (42.0 if has_right_gnd else 35.0), 4)
+    fb_shunt_comps: list[Any] = []
+
+    if fb_top_comp is not None and len(fb_top_comp.part.pins) == 2:
+        pts_ft = _buck_place_by_pin(
+            fb_top_comp, pin_net, False, {"top": vout_net, "bottom": fb_net},
+            "top", (fb_x, y_vout_top),
+        )
+        placed_comps.append(fb_top_comp)
+        placed_refs.add(fb_top_ref)
+        slot_of[fb_top_ref] = "fb_top"
+        right_cursor_x = fb_x
+        if fb_cff_comp is not None and len(fb_cff_comp.part.pins) == 2:
+            cff_x = round(fb_x + 30.0, 4)
+            _buck_place_by_pin(
+                fb_cff_comp, pin_net, False, {"top": vout_net, "bottom": fb_net},
+                "top", (cff_x, y_vout_top),
+            )
+            placed_comps.append(fb_cff_comp)
+            placed_refs.add(fb_cff_ref)
+            slot_of[fb_cff_ref] = "fb_cff"
+            right_cursor_x = cff_x
+        fb_mid_y = round(pts_ft["bottom"][1] - 10.0, 4)
+        if fb_bot_comp is not None and len(fb_bot_comp.part.pins) == 2:
+            _buck_place_by_pin(
+                fb_bot_comp, pin_net, False, {"top": fb_net, "bottom": gnd_net},
+                "top", (fb_x, fb_mid_y),
+            )
+            placed_comps.append(fb_bot_comp)
+            placed_refs.add(fb_bot_ref)
+            slot_of[fb_bot_ref] = "fb_bot"
+        shunt_x = round(right_cursor_x + 32.0, 4)
+        for idx_s, sref in enumerate(fb_shunt_refs):
+            scomp = by_ref[sref]
+            if len(scomp.part.pins) != 2:
+                continue
+            _buck_place_by_pin(
+                scomp, pin_net, False, {"top": fb_net, "bottom": gnd_net},
+                "top", (shunt_x, fb_mid_y),
+            )
+            placed_comps.append(scomp)
+            placed_refs.add(sref)
+            slot_of[sref] = f"fb_shunt#{idx_s}"
+            fb_shunt_comps.append(scomp)
+            right_cursor_x = shunt_x
+            shunt_x = round(shunt_x + 32.0, 4)
+        cout_x = round(right_cursor_x + 40.0, 4)
+    elif fb_bot_comp is not None or fb_shunt_refs:
+        # 无 fb_top：固定输出低噪 LDO 的 NR/BYP 旁路电容，或 LT3045 的 SET 电阻+电容到 GND
+        fb_hits = _chip_pins_for_net(fb_net, prefer_side="right")
+        y_fb = fb_hits[0][1][1] if fb_hits else round(y_vout_top - 20.0, 4)
+        shunt_list = ([fb_bot_ref] if fb_bot_comp is not None else []) + list(fb_shunt_refs)
+        sx = fb_x
+        for idx_s, sref in enumerate(shunt_list):
+            if sref not in by_ref or sref in placed_refs:
+                continue
+            scomp = by_ref[sref]
+            if len(scomp.part.pins) != 2:
+                continue
+            _buck_place_by_pin(
+                scomp, pin_net, False, {"top": fb_net, "bottom": gnd_net},
+                "top", (sx, y_fb),
+            )
+            placed_comps.append(scomp)
+            placed_refs.add(sref)
+            slot_of[sref] = f"fb_shunt#{idx_s}"
+            fb_shunt_comps.append(scomp)
+            right_cursor_x = sx
+            sx = round(sx + 32.0, 4)
+        cout_x = round(right_cursor_x + 40.0, 4)
+    else:
+        cout_x = round(rx + (52.0 if has_right_gnd else 40.0), 4)
+
+    # 输出电容并联排（Cout）：顶脚严格对齐 y_vout_top，小电容靠内、大电容靠外
+    cout_refs = [r for r in (roles.get("cout") or []) if r in by_ref and r not in placed_refs]
+    for idx_co, cref in enumerate(cout_refs):
+        ccomp = by_ref[cref]
+        if len(ccomp.part.pins) != 2:
+            continue
+        _buck_place_by_pin(
+            ccomp, pin_net, False, {"top": vout_net, "bottom": gnd_net},
+            "top", (cout_x, y_vout_top),
+        )
+        placed_comps.append(ccomp)
+        placed_refs.add(cref)
+        slot_of[cref] = f"cout#{idx_co}"
+        cout_x = round(cout_x + 35.0, 4)
+
+    # 右侧状态上拉（PGOOD/PG）
+    pgood_items = list(roles.get("pgood_pulls") or [])
+    for idx_pg, pg in enumerate(pgood_items):
+        pref = str(pg.get("ref") or "")
+        pnum = str(pg.get("pin_num") or "")
+        pnet = str(pg.get("pin_net") or "")
+        pull_net = str(pg.get("pull_net") or "")
+        if pref not in by_ref or pref in placed_refs or pnum not in chip_pins:
+            continue
+        pcomp = by_ref[pref]
+        if len(pcomp.part.pins) != 2:
+            continue
+        py = chip_pins[pnum][1]
+        pg_x = round(max(rx + 42.0, cout_x + 15.0) if (fb_top_comp is not None) else (rx + 42.0), 4)
+        _buck_place_by_pin(
+            pcomp, pin_net, True, {"left": pnet, "right": pull_net},
+            "left", (pg_x, py),
+        )
+        placed_comps.append(pcomp)
+        placed_refs.add(pref)
+        slot_of[pref] = f"pgood#{idx_pg}"
+
+    # ---- 2. 左侧输入级：先排 EN/SHDN/BIAS 控制支路，再在其左侧平齐 VIN 母线排 Cin ----
+    # 这样 Cin 下方完全开阔，GND 旗标稳稳朝下，且 Cin — LDO — Cout 保持同一水平功率主干；
+    # 若 EN 上拉电阻另一端就是 VIN（最常见），直接垂直并入上方 VIN 主干，消除多余输入电源旗标。
+    vin_hits = _chip_pins_for_net(vin_net, prefer_side="left")
+    y_vin_top = vin_hits[0][1][1] if vin_hits else round(chip.y + 20.0, 4)
+    vin_bus_x = round(lx - 15.0, 4)
+
+    ctrl_branches = list(roles.get("ctrl_branches") or [])
+    ctrl_branches.sort(key=lambda b: chip_pins.get(str(b.get("pin_num") or ""), (0.0, 0.0))[1])
+    ctrl_x = round(lx - 22.0, 4)
+    ctrl_left_edge = lx
+    ctrl_has_non_vin_left_flag = False
+    vin_tap_refs: list[str] = []
+    for idx_c, br in enumerate(ctrl_branches):
+        pnum = str(br.get("pin_num") or "")
+        pnet = str(br.get("pin_net") or "")
+        kind = str(br.get("kind") or "")
+        if pnum not in chip_pins:
+            continue
+        py = chip_pins[pnum][1]
+        if kind == "shunt":
+            sref = str(br.get("bot_ref") or "")
+            if sref in by_ref and sref not in placed_refs and len(by_ref[sref].part.pins) == 2:
+                _buck_place_by_pin(
+                    by_ref[sref], pin_net, False, {"top": pnet, "bottom": gnd_net},
+                    "top", (ctrl_x, py),
+                )
+                placed_comps.append(by_ref[sref])
+                placed_refs.add(sref)
+                slot_of[sref] = f"ctrl_shunt#{idx_c}"
+                ctrl_left_edge = min(ctrl_left_edge, ctrl_x)
+                ctrl_x = round(ctrl_x - 50.0, 4)
+        elif kind == "divider":
+            tref = str(br.get("top_ref") or "")
+            bref = str(br.get("bot_ref") or "")
+            tnet = str(br.get("top_net") or "")
+            if (tref in by_ref and bref in by_ref
+                    and tref not in placed_refs and bref not in placed_refs
+                    and len(by_ref[tref].part.pins) == 2 and len(by_ref[bref].part.pins) == 2):
+                _buck_place_by_pin(
+                    by_ref[bref], pin_net, False, {"top": pnet, "bottom": gnd_net},
+                    "top", (ctrl_x, py),
+                )
+                pts_t = _buck_place_by_pin(
+                    by_ref[tref], pin_net, True, {"right": pnet, "left": tnet},
+                    "right", (round(ctrl_x - 18.0, 4), py),
+                )
+                placed_comps.extend([by_ref[bref], by_ref[tref]])
+                placed_refs.update([bref, tref])
+                slot_of[bref] = f"ctrl_div_bot#{idx_c}"
+                slot_of[tref] = f"ctrl_div_top#{idx_c}"
+                left_x_t = pts_t["left"][0]
+                ctrl_left_edge = min(ctrl_left_edge, left_x_t)
+                if tnet == vin_net:
+                    vin_tap_refs.append(tref)
+                else:
+                    ctrl_has_non_vin_left_flag = True
+                ctrl_x = round(left_x_t - 35.0, 4)
+        elif kind == "pull":
+            tref = str(br.get("top_ref") or "")
+            tnet = str(br.get("top_net") or "")
+            if tref in by_ref and tref not in placed_refs and len(by_ref[tref].part.pins) == 2:
+                pts_t = _buck_place_by_pin(
+                    by_ref[tref], pin_net, True, {"right": pnet, "left": tnet},
+                    "right", (ctrl_x, py),
+                )
+                placed_comps.append(by_ref[tref])
+                placed_refs.add(tref)
+                slot_of[tref] = f"ctrl_pull#{idx_c}"
+                left_x_t = pts_t["left"][0]
+                ctrl_left_edge = min(ctrl_left_edge, left_x_t)
+                if tnet == vin_net:
+                    vin_tap_refs.append(tref)
+                else:
+                    ctrl_has_non_vin_left_flag = True
+                ctrl_x = round(left_x_t - 35.0, 4)
+
+    cin_refs = [r for r in (roles.get("cin") or []) if r in by_ref and r not in placed_refs]
+    if ctrl_left_edge < lx - 0.5:
+        cin_gap = 58.0 if ctrl_has_non_vin_left_flag else 42.0
+        cin_x = round(min(vin_bus_x - 30.0, ctrl_left_edge - cin_gap), 4)
+    else:
+        cin_x = round(vin_bus_x - 30.0, 4)
+    for idx_ci, cref in enumerate(cin_refs):
+        ccomp = by_ref[cref]
+        if len(ccomp.part.pins) != 2:
+            continue
+        _buck_place_by_pin(
+            ccomp, pin_net, False, {"top": vin_net, "bottom": gnd_net},
+            "top", (cin_x, y_vin_top),
+        )
+        placed_comps.append(ccomp)
+        placed_refs.add(cref)
+        slot_of[cref] = f"cin#{idx_ci}"
+        cin_x = round(cin_x - 35.0, 4)
+
+    # 未被角色覆盖的剩余件兜底放芯片正下方
+    leftover = [c for c in by_ref.values() if c.ref not in placed_refs]
+    if leftover:
+        bx = round(chip.x - 40.0, 4)
+        by = round(min(xy[1] for xy in chip_pins.values()) - 70.0, 4)
+        for idx_l, lcomp in enumerate(leftover):
+            lcomp.rotation, lcomp.mirror = 0.0, False
+            lcomp.bbox = pin_bbox(lcomp.part, 0.0, False)
+            _set_center(lcomp, bx + idx_l * 55.0, by)
+            placed_comps.append(lcomp)
+            placed_refs.add(lcomp.ref)
+            slot_of[lcomp.ref] = f"extra#{idx_l}"
+
+    frag = _filter_finish(ctx, placed_comps, slot_of, pin_net, warnings)
+
+    # ---- 3. 生成精确正交 wire_hints ----
+    final_chip_pins = {
+        str(p.number): _filter_pin_xy(chip, str(p.number))
+        for p in chip.part.pins
+    }
+    final_rx = max(xy[0] for xy in final_chip_pins.values() if xy is not None)
+    final_lx = min(xy[0] for xy in final_chip_pins.values() if xy is not None)
+    final_mid_x = (final_lx + final_rx) / 2.0
+
+    def _final_chip_pins_for(net_name: str, prefer_side: str = "") -> list[tuple[float, float]]:
+        pts = [
+            xy for num, xy in final_chip_pins.items()
+            if xy is not None and net_name and pin_net.get((chip.ref, num)) == net_name
+        ]
+        if prefer_side == "right":
+            rs = [p for p in pts if p[0] >= final_mid_x]
+            if rs:
+                pts = rs
+        elif prefer_side == "left":
+            ls = [p for p in pts if p[0] <= final_mid_x]
+            if ls:
+                pts = ls
+        pts.sort(key=lambda p: -p[1])
+        return pts
+
+    # 3a. VIN 左侧输入总线（多 VIN 脚自动竖向汇流 + 水平贯通至最左侧 Cin + EN 上拉直并入主干）
+    vin_pts = _final_chip_pins_for(vin_net, prefer_side="left")
+    if vin_net and vin_pts and (cin_refs or vin_tap_refs):
+        cin_top_pts = [
+            xy for cr in cin_refs
+            if (xy := _buck_pin_xy_of_net(by_ref[cr], pin_net, vin_net)) is not None
+        ]
+        tap_pts = [
+            xy for tr in vin_tap_refs
+            if tr in placed_refs and (xy := _buck_pin_xy_of_net(by_ref[tr], pin_net, vin_net)) is not None
+        ]
+        rail_y = cin_top_pts[0][1] if cin_top_pts else vin_pts[0][1]
+        all_xs = [p[0] for p in cin_top_pts] + [p[0] for p in tap_pts]
+        if all_xs:
+            leftmost_x = min(all_xs)
+            vbus_x = round(final_lx - 15.0, 4)
+            vpaths: list[list[tuple[float, float]]] = []
+            if len(vin_pts) == 1 and abs(vin_pts[0][1] - rail_y) <= 0.1:
+                vpaths.append([vin_pts[0], (leftmost_x, rail_y)])
+            else:
+                for pxy in vin_pts:
+                    vpaths.append([pxy, (vbus_x, pxy[1])])
+                bus_top = max(vin_pts[0][1], rail_y)
+                bus_bot = min(vin_pts[-1][1], rail_y)
+                if abs(bus_top - bus_bot) > 0.1:
+                    vpaths.append([(vbus_x, bus_bot), (vbus_x, bus_top)])
+                vpaths.append([(vbus_x, rail_y), (leftmost_x, rail_y)])
+            for txy in tap_pts:
+                if abs(txy[1] - rail_y) > 0.1:
+                    vpaths.append([txy, (txy[0], rail_y)])
+            frag.wire_hints[vin_net] = vpaths
+
+    # 3b. VOUT 右侧输出总线（多 VOUT 脚自动竖向汇流 + 水平贯通 FB_TOP / Cff / Cout，右端自动挂输出电源旗标）
+    vout_pts = _final_chip_pins_for(vout_net, prefer_side="right")
+    if vout_net and vout_pts:
+        vout_rail_pts: list[tuple[float, float]] = []
+        for cref_v in [fb_top_ref, fb_cff_ref] + cout_refs:
+            if cref_v and cref_v in placed_refs:
+                xy_v = _buck_pin_xy_of_net(by_ref[cref_v], pin_net, vout_net)
+                if xy_v is not None:
+                    vout_rail_pts.append(xy_v)
+        if vout_rail_pts:
+            vo_top = vout_pts[0][1]
+            vo_bot = vout_pts[-1][1]
+            rightmost_x = max(p[0] for p in vout_rail_pts)
+            vob_x = round(final_rx + 15.0, 4)
+            if len(vout_pts) == 1:
+                frag.wire_hints[vout_net] = [[vout_pts[0], (rightmost_x, vo_top)]]
+            else:
+                vopaths = [[pxy, (vob_x, pxy[1])] for pxy in vout_pts]
+                vopaths.append([(vob_x, vo_bot), (vob_x, vo_top)])
+                vopaths.append([(vob_x, vo_top), (rightmost_x, vo_top)])
+                frag.wire_hints[vout_net] = vopaths
+
+    # 3c. FB/ADJ/NR/SET 反馈或旁路网络
+    fb_pts = _final_chip_pins_for(fb_net, prefer_side="right")
+    if fb_net and fb_pts:
+        if fb_top_comp is not None and fb_bot_comp is not None:
+            ft_xy = _buck_pin_xy_of_net(fb_top_comp, pin_net, fb_net)
+            fb_xy = _buck_pin_xy_of_net(fb_bot_comp, pin_net, fb_net)
+            if ft_xy and fb_xy:
+                fpaths: list[list[tuple[float, float]]] = [[ft_xy, fb_xy]]
+                if abs(fb_pts[0][1] - ft_xy[1]) <= 0.1:
+                    fpaths.append([fb_pts[0], ft_xy])
+                elif abs(fb_pts[0][1] - fb_xy[1]) <= 0.1:
+                    fpaths.append([fb_pts[0], fb_xy])
+                else:
+                    jog_x = round(ft_xy[0] - 15.0, 4)
+                    fpaths.append([fb_pts[0], (jog_x, fb_pts[0][1]), (jog_x, ft_xy[1]), ft_xy])
+                if fb_cff_comp is not None:
+                    cff_xy = _buck_pin_xy_of_net(fb_cff_comp, pin_net, fb_net)
+                    if cff_xy:
+                        fpaths.append([ft_xy, cff_xy])
+                if fb_shunt_comps:
+                    sh_pts = [
+                        xy for sc in fb_shunt_comps
+                        if (xy := _buck_pin_xy_of_net(sc, pin_net, fb_net)) is not None
+                    ]
+                    if sh_pts:
+                        far_sh = max(sh_pts, key=lambda p: p[0])
+                        fpaths.append([fb_xy, far_sh])
+                frag.wire_hints[fb_net] = fpaths
+        elif fb_shunt_comps:
+            sh_pts = [
+                xy for sc in fb_shunt_comps
+                if (xy := _buck_pin_xy_of_net(sc, pin_net, fb_net)) is not None
+            ]
+            if sh_pts:
+                far_sh = max(sh_pts, key=lambda p: p[0])
+                if abs(fb_pts[0][1] - far_sh[1]) <= 0.1:
+                    frag.wire_hints[fb_net] = [[fb_pts[0], far_sh]]
+                else:
+                    frag.wire_hints[fb_net] = [[fb_pts[0], (sh_pts[0][0], fb_pts[0][1]), sh_pts[0], far_sh]]
+
+    # 3d. 左侧控制支路
+    for br in ctrl_branches:
+        pnum = str(br.get("pin_num") or "")
+        pnet = str(br.get("pin_net") or "")
+        pxy = final_chip_pins.get(pnum)
+        if not pnet or pxy is None:
+            continue
+        bot_ref = str(br.get("bot_ref") or "")
+        top_ref = str(br.get("top_ref") or "")
+        bot_xy = _buck_pin_xy_of_net(by_ref[bot_ref], pin_net, pnet) if (bot_ref and bot_ref in placed_refs) else None
+        top_xy = _buck_pin_xy_of_net(by_ref[top_ref], pin_net, pnet) if (top_ref and top_ref in placed_refs) else None
+        if bot_xy is not None and top_xy is not None:
+            if abs(bot_xy[1] - pxy[1]) <= 0.1 and abs(top_xy[1] - pxy[1]) <= 0.1:
+                pts_c = sorted([pxy, bot_xy, top_xy], key=lambda p: -p[0])
+                frag.wire_hints[pnet] = [[pts_c[0], pts_c[-1]]]
+            else:
+                frag.wire_hints[pnet] = [[pxy, (bot_xy[0], pxy[1]), bot_xy, top_xy]]
+        elif bot_xy is not None:
+            frag.wire_hints[pnet] = [[pxy, (bot_xy[0], pxy[1]), bot_xy]] if abs(bot_xy[1] - pxy[1]) > 0.1 else [[pxy, bot_xy]]
+        elif top_xy is not None:
+            frag.wire_hints[pnet] = [[pxy, (top_xy[0], pxy[1]), top_xy]] if abs(top_xy[1] - pxy[1]) > 0.1 else [[pxy, top_xy]]
+
+    # 3e. 右侧状态输出上拉
+    for pg in pgood_items:
+        pnum = str(pg.get("pin_num") or "")
+        pnet = str(pg.get("pin_net") or "")
+        pref = str(pg.get("ref") or "")
+        pxy = final_chip_pins.get(pnum)
+        if not pnet or pxy is None or pref not in placed_refs:
+            continue
+        xy_p = _buck_pin_xy_of_net(by_ref[pref], pin_net, pnet)
+        if xy_p is not None:
+            frag.wire_hints[pnet] = [[pxy, xy_p]]
+
+    return frag
+
+
 @register_topology("mfb_filter")
 def _layout_mfb_filter(ctx: SolveContext) -> Fragment:
     p = _filter_prepare(ctx)
@@ -7023,6 +7495,7 @@ def _plan_group(raw_group: dict[str, Any], comps_by_ref: dict[str, Any],
             "buck_roles": raw_group.get("buck_roles"),
             "boost_roles": raw_group.get("boost_roles"),
             "buck_boost_roles": raw_group.get("buck_boost_roles"),
+            "ldo_roles": raw_group.get("ldo_roles"),
         },
     ))
 
